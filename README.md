@@ -34,3 +34,9 @@
 أو مشاكل أجهزة قد تنتج عن استخدامه، بما في ذلك كتابة إعدادات على ذاكرة الأجهزة.
 WATTLY غير تابع ولا معتمد من Razer أو Logitech أو Microsoft أو أي شركة أخرى،
 وجميع الأسماء التجارية ملك لأصحابها. الترخيص: MIT.
+
+## دعم الأجهزة (بصدق، حسب المستوى)
+- **بطارية + تحكم:** ماوسات Razer اللاسلكية (Viper / DeathAdder / Basilisk / Cobra وغيرها) — قراءة بطارية وشحن، وتحكم DPI ومعدل استجابة ونوم وتوفير طاقة مع تأكيد بإعادة القراءة. كتابة DPI على Viper V3 Pro SE ما تزال تحتاج تأكيد جهاز حقيقي، وأغلق Synapse وقت التعديل.
+- **بطارية عامة:** أي جهاز بلوتوث يعرض بطاريته لويندوز (سماعات وكيبوردات وماوسات)، وأجهزة BLE بخدمة Battery Service، ويدات Xbox عبر XInput (نسبة تقريبية).
+- **تعرّف فقط حاليًا:** Logitech وSteelSeries وCorsair وHyperX وASUS ROG وMSI وGlorious وFinalmouse وPulsar وLamzu وNinjutso وEndgame Gear وZowie/BenQ وCooler Master وRoccat/Turtle Beach وKeychron وAttack Shark وAULA وAjazz وDarmoshark وVXE وATK وVGN وZaopin وMCHOSE وDelux وFantech وRedragon وHavit وRapoo وDareu وMachenike وGameSir و8BitDo وPlayStation وNintendo وغيرها — تظهر بالاسم والشركة والنوع وحالة الاتصال عبر USB/المستقبل، وقراءة بطاريتها عبر مستقبل 2.4GHz تحتاج بروتوكول كل شركة وتُضاف دفعات موثقة ومختبرة، لا ادعاءات.
+- مستقبلات صينية مشتركة (Ajazz / Akko / Attack Shark / AULA / MCHOSE / VXE...) قد تظهر باسم عائلة المستقبل لأن عدة شركات تتشارك نفس الشريحة.

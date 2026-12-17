@@ -51,7 +51,9 @@ typedef struct {
     int shapeOverride;// -1 auto, else type value
     int threshold;    // -1 use global, else percent
     int alertOff, pinned, hidden, prevCharging, prevConnected;
-    WCHAR pid[8];     // Razer USB product id, empty if not Razer
+    WCHAR pid[8];     // USB product id hex, empty if unknown
+    int vid;          // USB vendor id, 0 if unknown
+    WCHAR brand[40];  // recognized brand, empty if unknown
     int dpi, polling, idleSec, lowThr;
     int controlState; // 0 n/a, 1 detected, 2 read-ok, 3 write-verified
     int stages[5];    // editable DPI stages
@@ -181,9 +183,132 @@ static void cleanName(WCHAR *name) {
     while (n > 0 && name[n - 1] == L' ') name[--n] = 0;
 }
 
+
+// ---------- Brand recognition database ----------
+// VID facts from public USB ID lists and open-source battery projects
+// (Cheddar, HaloBattery, BatteryHub compatibility tables; facts only).
+// Shared receiver VIDs (3151/320F/3554/248A...) serve several Chinese
+// brands, so their label names the family, not one brand.
+typedef struct { int vid; const WCHAR *brand; int typeHint; } BrandVid;
+static const BrandVid BRAND_VIDS[] = {
+    {0x1532, L"Razer", 0}, {0x046D, L"Logitech", 0},
+    {0x1038, L"SteelSeries", 0}, {0x1B1C, L"Corsair", 0},
+    {0x03F0, L"HyperX", 0}, {0x0951, L"HyperX", 0},
+    {0x0B05, L"ASUS ROG", 0}, {0x1462, L"MSI", 0},
+    {0x258A, L"Glorious", 1}, {0x361D, L"Finalmouse", 1},
+    {0x3710, L"Pulsar", 1}, {0x3367, L"Endgame Gear", 1},
+    {0x04A5, L"Zowie / BenQ", 1}, {0x2516, L"Cooler Master", 0},
+    {0x1E7D, L"Roccat", 0}, {0x3434, L"Keychron", 0},
+    {0x19F5, L"NuPhy", 2}, {0x24AE, L"Rapoo", 0},
+    {0x2DC8, L"8BitDo", 4}, {0x3537, L"GameSir", 4},
+    {0x045E, L"Xbox / Microsoft", 4}, {0x054C, L"PlayStation / Sony", 0},
+    {0x057E, L"Nintendo", 4}, {0x05AC, L"Apple", 0},
+    {0x373B, L"ATK / VXE", 1}, {0x260D, L"Dareu", 1},
+    {0x3151, L"Ajazz / Akko / Attack Shark", 0},
+    {0x320F, L"AULA / MCHOSE / VGN", 2},
+    {0x3554, L"VXE / Ajazz / MCHOSE", 0},
+    {0x248A, L"Ajazz", 1}, {0x249A, L"Ajazz", 1},
+    {0x363C, L"Ajazz", 1}, {0xA8A5, L"Ajazz", 1}, {0xA8A4, L"Ajazz", 1},
+    {0x1A2C, L"Attack Shark / Ajazz", 2},
+    {0x1D57, L"AULA / Attack Shark", 0},
+    {0x04D9, L"Redragon / Holtek", 0},
+    {0, NULL, 0}
+};
+static const WCHAR *BRAND_NAMES[] = {
+    L"razer", L"logitech", L"steelseries", L"corsair", L"hyperx",
+    L"asus", L"rog", L"msi", L"glorious", L"finalmouse", L"pulsar",
+    L"lamzu", L"ninjutso", L"endgame", L"zowie", L"benq",
+    L"cooler master", L"roccat", L"turtle beach", L"keychron",
+    L"attack shark", L"aula", L"ajazz", L"darmoshark", L"vxe",
+    L"atk", L"vgn", L"zaopin", L"mchose", L"delux", L"fantech",
+    L"redragon", L"havit", L"rapoo", L"dareu", L"machenike",
+    L"gamesir", L"8bitdo", L"xbox", L"dualsense", L"dualshock",
+    L"nintendo", L"akko", L"monsgeek", L"epomaker", L"nuphy",
+    L"wlmouse", L"g-wolves", L"scyrox", L"incott", NULL
+};
+static const WCHAR *brandFromVid(int vid, int *typeHint) {
+    for (int i = 0; BRAND_VIDS[i].brand; i++)
+        if (BRAND_VIDS[i].vid == vid) {
+            if (typeHint) *typeHint = BRAND_VIDS[i].typeHint;
+            return BRAND_VIDS[i].brand;
+        }
+    return NULL;
+}
+static int nameHasAny(const WCHAR *name, const WCHAR *const *words) {
+    for (int i = 0; words[i]; i++)
+        if (containsI(name, words[i])) return 1;
+    return 0;
+}
+static int inferType(const WCHAR *name) {
+    static const WCHAR *const mice[] = {
+        L"mouse", L"viper", L"basilisk", L"deathadder", L"cobra",
+        L"naga", L"orochi", L"g pro", L"superlight", L"mx master",
+        L"mx anywhere", L"g305", L"g502", L"g703", L"g903", L"aerox",
+        L"rival", L"prime", L"harpe", L"keris", L"chakram", L"gladius",
+        L"pulsefire", L"haste", L"model o", L"model d", L"ultralight",
+        L"starlight", L"xlite", L"atlantis", L"maya", L"thorn",
+        L"sora", L"op1", L"xm1", L"xm2", L"mm711", L"mm731", L"kone",
+        L"burst", L"kain", L"aj159", L"aj179", L"aj139", L"aj199",
+        L"attack shark x", L"r1", L"r3", L"x3", L"x6", L"x11",
+        L"darmoshark", L"vxe r1", L"dragonfly", L"zaopin", L"mchose a",
+        L"mchose l7", L"mchose m7", L"delux", L"fantech", L"havit",
+        L"dareu a", L"machenike", L"lamzu", L"ninjutso", L"pulsar",
+        L"finalmouse", L"glorious", L"endgame", L"zowie", NULL};
+    static const WCHAR *const kbs[] = {
+        L"keyboard", L"blackwidow", L"huntsman", L"deathstalker",
+        L"apex", L"k70", L"k65", L"k100", L"alloy", L"azoth",
+        L"strix", L"keychron", L"ak992", L"ak820", L"ak870", L"ak35",
+        L"aula f", L"f75", L"f87", L"f99", L"redragon k", L"dareu ek",
+        L"machenike k", L"mchose k", L"mchose g", L"mx keys",
+        L"magic keyboard", L"nuphy", L"akko", L"monsgeek", L"epomaker",
+        L"vgn v", L"vxe75", L"atk v", L"attack shark x98",
+        L"attack shark k", NULL};
+    static const WCHAR *const heads[] = {
+        L"headset", L"headphone", L"arctis", L"blackshark", L"kraken",
+        L"barracuda", L"kai ra", L"kaira", L"cloud", L"g733", L"g pro x",
+        L"hs80", L"hs65", L"virtuoso", L"rog delta", L"rog cetra",
+        L"pulse elite", L"inzone", L"wh-1000", L"wf-1000", L"airpods",
+        L"buds", L"earbuds", L"turtle beach", L"stealth", NULL};
+    static const WCHAR *const pads[] = {
+        L"controller", L"xbox", L"dualsense", L"dualshock", L"8bitdo",
+        L"gamesir", L"vader", L"cyclone", L"tarantula", L"pro controller",
+        L"joy-con", L"gamepad", NULL};
+    if (nameHasAny(name, pads)) return 4;
+    if (nameHasAny(name, heads)) return 3;
+    if (nameHasAny(name, kbs)) return 2;
+    if (nameHasAny(name, mice)) return 1;
+    return 0;
+}
+static const WCHAR *brandFromName(const WCHAR *name) {
+    static const struct { const WCHAR *key; const WCHAR *brand; } map[] = {
+        {L"attack shark", L"Attack Shark"}, {L"ajazz", L"Ajazz"},
+        {L"aula", L"AULA"}, {L"darmoshark", L"Darmoshark"},
+        {L"lamzu", L"Lamzu"}, {L"ninjutso", L"Ninjutso"},
+        {L"zaopin", L"Zaopin"}, {L"mchose", L"MCHOSE"},
+        {L"delux", L"Delux"}, {L"fantech", L"Fantech"},
+        {L"redragon", L"Redragon"}, {L"havit", L"Havit"},
+        {L"rapoo", L"Rapoo"}, {L"dareu", L"Dareu"},
+        {L"machenike", L"Machenike"}, {L"gamesir", L"GameSir"},
+        {L"8bitdo", L"8BitDo"}, {L"keychron", L"Keychron"},
+        {L"steelseries", L"SteelSeries"}, {L"logitech", L"Logitech"},
+        {L"razer", L"Razer"}, {L"corsair", L"Corsair"},
+        {L"hyperx", L"HyperX"}, {L"glorious", L"Glorious"},
+        {L"finalmouse", L"Finalmouse"}, {L"pulsar", L"Pulsar"},
+        {L"endgame", L"Endgame Gear"}, {L"zowie", L"Zowie / BenQ"},
+        {L"cooler master", L"Cooler Master"}, {L"roccat", L"Roccat"},
+        {L"turtle beach", L"Turtle Beach"}, {L"vgn", L"VGN"},
+        {L"vxe", L"VXE"}, {L"atk", L"ATK"}, {L"akko", L"Akko"},
+        {L"monsgeek", L"MonsGeek"}, {L"epomaker", L"Epomaker"},
+        {L"nuphy", L"NuPhy"}, {L"dualsense", L"PlayStation / Sony"},
+        {L"xbox", L"Xbox / Microsoft"}, {NULL, NULL}};
+    for (int i = 0; map[i].key; i++)
+        if (containsI(name, map[i].key)) return map[i].brand;
+    return NULL;
+}
+
 static void addDevice(Device *list, int *count, const WCHAR *rawName,
                       int percent, int connected, int approx, int source) {
-    if (percent < 0) return;
+    if (percent < -1) return;
     if (percent > 100) percent = 100;
     WCHAR name[128];
     copyW(name, 128, rawName);
@@ -192,8 +317,9 @@ static void addDevice(Device *list, int *count, const WCHAR *rawName,
     for (int i = 0; i < *count; i++) {
         if (_wcsicmp(list[i].name, name) == 0) {
             // prefer connected reading, then exact over approx
-            if ((connected == 1 && list[i].connected != 1) ||
-                (list[i].approx && !approx)) {
+            if ((list[i].percent < 0 && percent >= 0) ||
+                (percent >= 0 && connected == 1 && list[i].connected != 1) ||
+                (percent >= 0 && list[i].approx && !approx)) {
                 list[i].percent = percent;
                 list[i].connected = connected;
                 list[i].approx = approx;
@@ -211,17 +337,9 @@ static void addDevice(Device *list, int *count, const WCHAR *rawName,
     d->lowThr = -1;
     { static const int def[5] = {400,800,1600,3200,6400};
       for (int i = 0; i < 5; i++) d->stages[i] = def[i]; }
-    if (containsI(name, L"mouse") || containsI(name, L"viper") ||
-        containsI(name, L"basilisk") || containsI(name, L"deathadder") ||
-        containsI(name, L"mx master")) d->type = 1;
-    else if (containsI(name, L"keyboard") || containsI(name, L"ak992") ||
-             containsI(name, L"blackwidow")) d->type = 2;
-    else if (containsI(name, L"headset") || containsI(name, L"headphone") ||
-             containsI(name, L"arctis") || containsI(name, L"blackshark") ||
-             containsI(name, L"wh-1000") || containsI(name, L"airpods") ||
-             containsI(name, L"buds")) d->type = 3;
-    else if (containsI(name, L"controller") || containsI(name, L"xbox") ||
-             containsI(name, L"dualsense")) d->type = 4;
+    d->type = inferType(name);
+    { const WCHAR *br = brandFromName(name);
+      if (br) copyW(d->brand, 40, br); }
     copyW(d->name, 128, name);
     copyW(d->displayName, 128, d->name);
     d->source = source;
@@ -542,6 +660,8 @@ static void scanRazer(Device *list, int *count) {
             for (int j = 0; j < *count; j++) {
                 if (_wcsicmp(list[j].name, name) == 0) {
                     copyW(list[j].pid, 8, pid);
+                    list[j].vid = 0x1532;
+                    copyW(list[j].brand, 40, L"Razer");
                     if (list[j].controlState == 0) list[j].controlState = 1;
                     list[j].percent = percent;
                     list[j].connected = 1;
@@ -948,33 +1068,85 @@ static void exportHistory(int asJson) {
     logEvent(tr(L"تم تصدير السجل JSON", L"History exported as JSON"));
 }
 
-// Wired HID keyboards/mice: shown as connected, no battery to read.
-static void scanWired(Device *list, int *count) {
-    static const GUID HID_CLASS =
-        {0x745A17A0,0x74D3,0x11D0,{0xB6,0xFE,0x00,0xA0,0xC9,0x0F,0x57,0xDA}};
-    HDEVINFO set = SetupDiGetClassDevsW(&HID_CLASS, NULL, NULL,
-                                        DIGCF_PRESENT);
+// ---------- Source 5: HID brand recognition (all brands) ----------
+// Enumerates HID interfaces, parses VID/PID, matches the brand database
+// (VID or friendly-name keywords). Recognition only: percent stays -1
+// unless a battery source above already read it. No vendor protocol is
+// spoken here, so nothing can be written to a device by this scan.
+static int parseVidPid(const WCHAR *path, int *vid, int *pid) {
+    const WCHAR *v = NULL, *q = NULL;
+    for (const WCHAR *t = path; *t; t++) {
+        if ((t[0] == L'v' || t[0] == L'V') && _wcsnicmp(t, L"vid_", 4) == 0) v = t + 4;
+        if ((t[0] == L'p' || t[0] == L'P') && _wcsnicmp(t, L"pid_", 4) == 0) q = t + 4;
+    }
+    if (!v || !q) return 0;
+    *vid = (int)wcstoul(v, NULL, 16);
+    *pid = (int)wcstoul(q, NULL, 16);
+    return *vid != 0;
+}
+static void scanHidBrands(Device *list, int *count) {
+    static const GUID HID_GUID =
+        {0x4D1E55B2,0xF16F,0x11CF,{0x88,0xCB,0x00,0x11,0x11,0x00,0x00,0x30}};
+    HDEVINFO set = SetupDiGetClassDevsW(&HID_GUID, NULL, NULL,
+                                        DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
     if (set == INVALID_HANDLE_VALUE) return;
-    SP_DEVINFO_DATA data; data.cbSize = sizeof(data);
-    for (DWORD i = 0; SetupDiEnumDeviceInfo(set, i, &data); i++) {
+    SP_DEVICE_INTERFACE_DATA iface; iface.cbSize = sizeof(iface);
+    int seenVid[64], seenPid[64], nSeen = 0;
+    for (DWORD i = 0; SetupDiEnumDeviceInterfaces(set, NULL, &HID_GUID, i, &iface); i++) {
+        DWORD need = 0;
+        SetupDiGetDeviceInterfaceDetailW(set, &iface, NULL, 0, &need, NULL);
+        if (need == 0 || need > 8192) continue;
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W *detail =
+            (SP_DEVICE_INTERFACE_DETAIL_DATA_W *)malloc(need);
+        if (!detail) continue;
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        SP_DEVINFO_DATA dev; dev.cbSize = sizeof(dev);
+        if (!SetupDiGetDeviceInterfaceDetailW(set, &iface, detail, need, NULL, &dev)) {
+            free(detail); continue;
+        }
+        int vid = 0, pid = 0;
+        int parsed = parseVidPid(detail->DevicePath, &vid, &pid);
+        free(detail);
+        if (!parsed || vid == 0x1532) continue; // Razer scan owns Razer
+        int dup = 0;
+        for (int j = 0; j < nSeen; j++)
+            if (seenVid[j] == vid && seenPid[j] == pid) dup = 1;
+        if (dup) continue;
         WCHAR name[128] = L"";
-        if (!getPropString(set, &data, &KEY_FRIENDLY, name, 128)) {
+        if (!getPropString(set, &dev, &KEY_FRIENDLY, name, 128)) {
             DWORD type = 0;
             SetupDiGetDeviceRegistryPropertyW(
-                set, &data, SPDRP_DEVICEDESC, &type, (PBYTE)name,
+                set, &dev, SPDRP_DEVICEDESC, &type, (PBYTE)name,
                 sizeof(name), NULL);
         }
-        if (!name[0]) continue;
-        int kb = containsI(name, L"keyboard") || containsI(name, L"ajazz");
-        int ms = containsI(name, L"mouse");
-        if (!kb && !ms) continue;
-        if (containsI(name, L"razer")) continue; // Razer scan owns it
-        int dup = 0;
-        for (int j = 0; j < *count; j++)
-            if (_wcsicmp(list[j].name, name) == 0) dup = 1;
-        if (dup) continue;
-        addDevice(list, count, name, -1, 1, 0, 4);
-        if (*count > 0) list[*count - 1].type = kb ? 2 : 1;
+        int typeHint = 0;
+        const WCHAR *brand = brandFromVid(vid, &typeHint);
+        if (!brand) brand = brandFromName(name);
+        if (!brand) continue; // unknown vendor: stay out of the list
+        if (nSeen < 64) { seenVid[nSeen] = vid; seenPid[nSeen] = pid; nSeen++; }
+        // generic names become "Brand device"; real names stay as-is
+        WCHAR disp[128];
+        if (!name[0] || containsI(name, L"HID-compliant") ||
+            containsI(name, L"USB Input Device") ||
+            containsI(name, L"Wireless Receiver") ||
+            containsI(name, L"2.4G Receiver")) {
+            _snwprintf(disp, 128, tr(L"%s - جهاز", L"%s device"), brand);
+        } else copyW(disp, 128, name);
+        int before = *count;
+        addDevice(list, count, disp, -1, 1, 0, 4);
+        for (int j = 0; j < *count; j++) {
+            if (_wcsicmp(list[j].name, disp) == 0) {
+                if (list[j].vid == 0) {
+                    list[j].vid = vid;
+                    _snwprintf(list[j].pid, 8, L"%04x", pid);
+                }
+                if (!list[j].brand[0]) copyW(list[j].brand, 40, brand);
+                if (list[j].type == 0)
+                    list[j].type = typeHint ? typeHint : inferType(disp);
+                break;
+            }
+        }
+        (void)before;
     }
     SetupDiDestroyDeviceInfoList(set);
 }
@@ -987,7 +1159,7 @@ static void scanAll(Device *fresh, int *n) {
     scanBle(fresh, n);
     scanXinput(fresh, n);
     scanRazer(fresh, n);
-    scanWired(fresh, n);
+    scanHidBrands(fresh, n);
 }
 static void mergeFresh(Device *fresh, int n) {
     // keep low-battery notification state; reset when charged above threshold
@@ -1343,7 +1515,7 @@ static void drawRing(HDC dc, int cx, int cy, int r, int percent) {
     SelectObject(dc, ob);
     HPEN fgPen = CreatePen(PS_SOLID | PS_ENDCAP_ROUND, S(5), levelColor(percent));
     SelectObject(dc, fgPen);
-    int sweep = percent * 36 / 10; // degrees
+    int sweep = percent < 0 ? 0 : percent * 36 / 10; // degrees
     for (int deg = 0; deg <= sweep; deg += 3) {
         double a = (-90.0 + deg) * 3.14159265 / 180.0;
         int x = cx + (int)(r * cos(a)), y = cy + (int)(r * sin(a));
@@ -1353,7 +1525,8 @@ static void drawRing(HDC dc, int cx, int cy, int r, int percent) {
     SelectObject(dc, op);
     DeleteObject(bgPen); DeleteObject(fgPen);
     WCHAR txt[8];
-    _snwprintf(txt, 8, L"%d", percent);
+    if (percent < 0) copyW(txt, 8, L"-");
+    else _snwprintf(txt, 8, L"%d", percent);
     RECT tr2 = {cx - r, cy - S(14), cx + r, cy + S(14)};
     drawText(dc, txt, tr2, RGB(255, 255, 255), 17, 1, DT_CENTER | DT_VCENTER);
 }
@@ -1804,7 +1977,7 @@ static void paintSettings(HDC mem, RECT rc, int pad) {
         }
         if (g_devTab == 2 && d->pid[0]) {
             WCHAR idv[64];
-            _snwprintf(idv, 64, L"VID 1532 - PID %s", d->pid);
+            _snwprintf(idv, 64, L"VID %04X - PID %s", d->vid, d->pid);
             drawRow(mem, rc, pad, y, tr(L"معرّف USB", L"USB ID"), idv,
                     ZA_NONE, 0);
             y += S(56);
@@ -2410,7 +2583,9 @@ static void paintDashboard(HDC mem, RECT rc, int devicesOnly) {
         int hero = vis[0];
         for (int i = 0; i < nv; i++) {
             if (g_dev[vis[i]].pinned) { hero = vis[i]; break; }
-            if (g_dev[vis[i]].percent < g_dev[hero].percent) hero = vis[i];
+            if (g_dev[vis[i]].percent >= 0 &&
+                (g_dev[hero].percent < 0 ||
+                 g_dev[vis[i]].percent < g_dev[hero].percent)) hero = vis[i];
         }
         Device *d = &g_dev[hero];
         RECT heroCard = {rc.left + pad, y, rc.right - pad, y + S(190)};
@@ -2499,18 +2674,18 @@ static void paintDashboard(HDC mem, RECT rc, int devicesOnly) {
     }
 }
 static const WCHAR *connectionText(Device *d) {
-    if (d->pid[0]) {
+    if (d->vid == 0x1532 && d->pid[0]) {
         if (_wcsicmp(d->pid, L"00de") == 0 || _wcsicmp(d->pid, L"00c0") == 0)
             return tr(L"USB سلكي (HID)", L"USB wired (HID)");
         return tr(L"مستقبل لاسلكي 2.4GHz", L"2.4GHz wireless receiver");
     }
     if (d->source == 1) return tr(L"بلوتوث منخفض الطاقة BLE", L"Bluetooth LE");
     if (d->source == 2) return tr(L"لاسلكي Xbox", L"Xbox wireless");
-    if (d->source == 4) return tr(L"USB سلكي", L"USB wired");
+    if (d->source == 4) return tr(L"USB / مستقبل 2.4GHz", L"USB / 2.4GHz receiver");
     return tr(L"بلوتوث", L"Bluetooth");
 }
 static const WCHAR *capabilityText(Device *d) {
-    if (d->pid[0]) {
+    if (d->vid == 0x1532) {
         if (d->controlState >= 3)
             return tr(L"التحكم: مؤكد بالكتابة وإعادة القراءة",
                       L"Control: write-verified");
@@ -2520,7 +2695,10 @@ static const WCHAR *capabilityText(Device *d) {
         return tr(L"التحكم: مكتشف، لم يُختبر بعد",
                   L"Control: detected, untested");
     }
-    return tr(L"البطارية فقط، لا تحكم", L"Battery only, no control");
+    if (d->percent >= 0)
+        return tr(L"بطارية مقروءة، لا تحكم", L"Battery read, no control");
+    return tr(L"تعرّف فقط، البطارية تحتاج بروتوكول الشركة",
+              L"Recognized only; battery needs vendor protocol");
 }
 static void paintConnections(HDC mem, RECT rc, int pad) {
     paintHeader(mem, rc, pad, tr(L"الاتصالات", L"Connections"));
@@ -2535,8 +2713,8 @@ static void paintConnections(HDC mem, RECT rc, int pad) {
         WCHAR label[256], val[192];
         _snwprintf(label, 256, L"%s", d->displayName);
         if (d->pid[0])
-            _snwprintf(val, 192, L"%s - VID 1532 PID %s",
-                       connectionText(d), d->pid);
+            _snwprintf(val, 192, L"%s - VID %04X PID %s",
+                       connectionText(d), d->vid, d->pid);
         else
             _snwprintf(val, 192, L"%s", connectionText(d));
         drawRow(mem, rc, pad, y, label, val, ZA_CARD, i);
@@ -2609,7 +2787,8 @@ static void paintHome(HDC mem, RECT rc) {
         if (g_dev[i].hidden) continue;
         if (g_dev[i].connected == 1) connected++;
         if (g_dev[i].connected == 0 ||
-            g_dev[i].percent <= effThreshold(&g_dev[i])) alerts++;
+            (g_dev[i].percent >= 0 &&
+             g_dev[i].percent <= effThreshold(&g_dev[i]))) alerts++;
     }
     int y = S(128);
     if (g_mode == 0) y = S(118);
