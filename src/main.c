@@ -1,0 +1,3645 @@
+// WATTLY - Wireless Battery Monitor
+// Native Win32, single EXE, no runtime, no installer.
+// Shows battery % of wireless devices in the Windows tray + a small window.
+// Sources: Windows PnP Bluetooth battery property (HFP headsets etc.),
+// BLE GATT Battery Service (0x180F/0x2A19), XInput (Xbox controllers).
+#define WIN32_LEAN_AND_MEAN
+#define UNICODE
+#define _UNICODE
+#include <windows.h>
+#include <shellapi.h>
+#include <setupapi.h>
+#include <devpropdef.h>
+#include <string.h>
+#include <wchar.h>
+#include <stdio.h>
+#include <math.h>
+#include <time.h>
+#include <stdlib.h>
+#include <wininet.h>
+
+#define MAX_DEVICES 32
+#define WM_TRAYICON (WM_APP + 1)
+#define ID_TRAY 1
+#define ID_TIMER 2
+#define ID_ANIM 3
+#define WATTLY_VERSION L"4.7.0"
+#define WATTLY_REPO L"vire67/WATTLY"  // GitHub owner/repo for releases
+#define WM_UPDATE_DONE (WM_APP + 7)
+#define IDM_OPEN 1001
+#define IDM_REFRESH 1002
+#define IDM_AUTOSTART 1003
+#define IDM_NOTIFY 1004
+#define IDM_DIAG 1005
+#define IDM_QUIT 1006
+#define IDM_LANG 1007
+#define IDM_SETTINGS 1008
+#define REFRESH_MS 60000
+#define LOW_BATTERY 20
+
+typedef struct {
+    WCHAR name[128];
+    int source; // 0 bluetooth, 1 BLE, 2 wireless
+    int percent;      // 0..100, -1 unknown
+    int connected;    // 1 yes, 0 no, -1 unknown
+    int approx;       // percent is approximate (XInput levels)
+    int notifiedLow;  // already sent low-battery balloon
+    int charging;     // 1 charging, 0 not, -1 unknown
+    int type;         // 0 unknown, 1 mouse, 2 keyboard, 3 headset, 4 controller
+    WCHAR displayName[128];
+    int colorIdx;     // shape color palette index
+    int shapeOverride;// -1 auto, else type value
+    int threshold;    // -1 use global, else percent
+    int alertOff, pinned, hidden, prevCharging, prevConnected;
+    WCHAR pid[8];     // Razer USB product id, empty if not Razer
+    int dpi, polling, idleSec, lowThr;
+    int controlState; // 0 n/a, 1 detected, 2 read-ok, 3 write-verified
+    int stages[5];    // editable DPI stages
+} Device;
+
+static Device g_dev[MAX_DEVICES];
+static int g_count = 0;
+static HWND g_hwnd = NULL;
+static HINSTANCE g_inst = NULL;
+static NOTIFYICONDATAW g_nid;
+static HICON g_trayIcon = NULL;
+static float g_scale = 1.0f;
+static int g_notifyEnabled = 1;
+static int g_threshold = 20, g_quietFs = 1, g_fullNotify = 1, g_refreshSec = 60;
+static int g_disconnectNotify = 1;
+static int g_view = 0; // 0 list, 1 general settings, 2 device settings
+static int g_sel = -1;
+static HWND g_editName = NULL;
+static void resizeWindow(void);
+static void logEvent(const WCHAR *text);
+static void saveDeviceSettings(Device *d);
+static const WCHAR *capabilityText(Device *d);
+static const WCHAR *connectionText(Device *d);
+static int g_devTab = 0;
+static int g_stageSel = 2;
+static int g_mode = 1;      // 0 simple, 1 medium, 2 complex
+static int g_theme = 0;     // 0 lime, 1 blue, 2 violet, 3 amber
+static int g_overlayOn = 1;
+static int g_overlayPos = 1; // 0 TL, 1 TR, 2 BL, 3 BR
+static int g_overlayShape = 0; // 0 ring, 1 pill, 2 bar, 3 minimal
+static DWORD g_overlayUntil = 0;
+static int g_prevLowest = -2;
+static int g_wizStep = 0;
+static HWND g_overlay = NULL;
+static DWORD g_startTick = 0;
+static COLORREF accentColor(void) {
+    static const COLORREF a[4] = {RGB(197, 220, 155), RGB(140,190,255),
+                                  RGB(190,160,255), RGB(255,205,120)};
+    return a[g_theme & 3];
+}
+// physics animation: spring-damper per value, 60fps timer
+static float g_dispPct[64], g_velPct[64];
+static float g_slide = 0, g_slideVel = 0;
+static int g_dragDpi = 0, g_dragVal = 0;
+static int g_hoverCard = -1;
+static float g_hoverLift = 0, g_hoverVel = 0;
+static void startAnim(void) {
+    if (g_hwnd) SetTimer(g_hwnd, ID_ANIM, 16, NULL);
+}
+static int animStep(void) {
+    int busy = 0;
+    for (int i = 0; i < g_count && i < 64; i++) {
+        float target = (float)g_dev[i].percent;
+        float f = (target - g_dispPct[i]) * 0.14f;   // spring
+        g_velPct[i] = (g_velPct[i] + f) * 0.76f;     // damping
+        g_dispPct[i] += g_velPct[i];
+        if (fabsf(target - g_dispPct[i]) > 0.05f ||
+            fabsf(g_velPct[i]) > 0.05f) busy = 1;
+        else { g_dispPct[i] = target; g_velPct[i] = 0; }
+    }
+    float ht = g_hoverCard >= 0 ? 1.0f : 0.0f;
+    g_hoverVel = (g_hoverVel + (ht - g_hoverLift) * 0.22f) * 0.72f;
+    g_hoverLift += g_hoverVel;
+    if (fabsf(ht - g_hoverLift) > 0.01f) busy = 1;
+    float f = (0 - g_slide) * 0.16f;
+    g_slideVel = (g_slideVel + f) * 0.74f;
+    g_slide += g_slideVel;
+    if (fabsf(g_slide) > 0.002f || fabsf(g_slideVel) > 0.002f) busy = 1;
+    else { g_slide = 0; g_slideVel = 0; }
+    return busy;
+}
+static WCHAR g_lastUpdate[32] = L"";
+static void doRefresh(void);
+static int g_diagPnp = 0, g_diagBle = 0, g_diagXinput = 0, g_diagRazer = 0;
+static int g_langAr = 1;      // UI language: 1 Arabic, 0 English
+static int g_langSetting = 0; // 0 auto (Windows), 1 Arabic, 2 English
+static const WCHAR *tr(const WCHAR *ar, const WCHAR *en) { return g_langAr ? ar : en; }
+static const WCHAR *sourceText(int code) {
+    if (code == 1) return tr(L"بلوتوث منخفض الطاقة", L"Bluetooth LE");
+    if (code == 2) return tr(L"لاسلكي", L"Wireless");
+    return tr(L"بلوتوث", L"Bluetooth");
+}
+static RECT g_btnRefresh, g_btnBt, g_dpiSlider;
+static UINT g_taskbarCreated = 0;
+#define WM_SCAN_DONE (WM_APP + 11)
+#define WM_MOUSE_DONE (WM_APP + 12)
+static Device g_fresh[MAX_DEVICES];
+static int g_freshN = 0;
+static volatile LONG g_scanBusy = 0, g_mouseBusy = 0;
+
+static int S(int v) { return (int)(v * g_scale + 0.5f); }
+
+// ---------- small helpers ----------
+static void copyW(WCHAR *dst, size_t cap, const WCHAR *src) {
+    if (!src) src = L"";
+    wcsncpy(dst, src, cap - 1);
+    dst[cap - 1] = 0;
+}
+static int containsI(const WCHAR *hay, const WCHAR *needle) {
+    size_t hn = wcslen(hay), nn = wcslen(needle);
+    if (nn == 0 || nn > hn) return 0;
+    for (size_t i = 0; i + nn <= hn; i++)
+        if (_wcsnicmp(hay + i, needle, nn) == 0) return 1;
+    return 0;
+}
+static void cleanName(WCHAR *name) {
+    static const WCHAR *suffixes[] = {
+        L" Hands-Free AG", L" Hands-Free", L" Avrcp Transport",
+        L" Stereo", L" LE Audio", L" Bluetooth LE", NULL
+    };
+    for (int i = 0; suffixes[i]; i++) {
+        size_t nl = wcslen(name), sl = wcslen(suffixes[i]);
+        if (nl > sl && _wcsicmp(name + nl - sl, suffixes[i]) == 0) {
+            name[nl - sl] = 0;
+            break;
+        }
+    }
+    // trim trailing spaces
+    size_t n = wcslen(name);
+    while (n > 0 && name[n - 1] == L' ') name[--n] = 0;
+}
+
+static void addDevice(Device *list, int *count, const WCHAR *rawName,
+                      int percent, int connected, int approx, int source) {
+    if (percent < 0) return;
+    if (percent > 100) percent = 100;
+    WCHAR name[128];
+    copyW(name, 128, rawName);
+    cleanName(name);
+    if (name[0] == 0) copyW(name, 128, tr(L"جهاز لاسلكي", L"Wireless device"));
+    for (int i = 0; i < *count; i++) {
+        if (_wcsicmp(list[i].name, name) == 0) {
+            // prefer connected reading, then exact over approx
+            if ((connected == 1 && list[i].connected != 1) ||
+                (list[i].approx && !approx)) {
+                list[i].percent = percent;
+                list[i].connected = connected;
+                list[i].approx = approx;
+                list[i].source = source;
+            }
+            return;
+        }
+    }
+    if (*count >= MAX_DEVICES) return;
+    Device *d = &list[(*count)++];
+    memset(d, 0, sizeof(*d));
+    d->charging = -1;
+    d->shapeOverride = -1; d->threshold = -1; d->prevCharging = -1;
+    d->prevConnected = -1;
+    d->lowThr = -1;
+    { static const int def[5] = {400,800,1600,3200,6400};
+      for (int i = 0; i < 5; i++) d->stages[i] = def[i]; }
+    if (containsI(name, L"mouse") || containsI(name, L"viper") ||
+        containsI(name, L"basilisk") || containsI(name, L"deathadder") ||
+        containsI(name, L"mx master")) d->type = 1;
+    else if (containsI(name, L"keyboard") || containsI(name, L"ak992") ||
+             containsI(name, L"blackwidow")) d->type = 2;
+    else if (containsI(name, L"headset") || containsI(name, L"headphone") ||
+             containsI(name, L"arctis") || containsI(name, L"blackshark") ||
+             containsI(name, L"wh-1000") || containsI(name, L"airpods") ||
+             containsI(name, L"buds")) d->type = 3;
+    else if (containsI(name, L"controller") || containsI(name, L"xbox") ||
+             containsI(name, L"dualsense")) d->type = 4;
+    copyW(d->name, 128, name);
+    copyW(d->displayName, 128, d->name);
+    d->source = source;
+    d->percent = percent;
+    d->connected = connected;
+    d->approx = approx;
+}
+
+// ---------- PnP property helpers ----------
+static const DEVPROPKEY KEY_BATTERY =
+    {{0x104EA319,0x6EE2,0x4701,{0xBD,0x47,0x8D,0xDB,0xF4,0x25,0xBB,0xE5}}, 2};
+static const DEVPROPKEY KEY_FRIENDLY =
+    {{0xA45C254E,0xDF1C,0x4EFD,{0x80,0x20,0x67,0xD1,0x46,0xA8,0x50,0xE0}}, 14};
+static const DEVPROPKEY KEY_CONNECTED =
+    {{0x83DA6326,0x97A6,0x4088,{0x94,0x53,0xA1,0x92,0x3F,0x57,0x3B,0x29}}, 15};
+static const DEVPROPKEY KEY_PARENT =
+    {{0x4340A6C5,0x93FA,0x4706,{0x97,0x2C,0x7B,0x64,0x80,0x08,0xA5,0xA7}}, 8};
+
+static int getPropString(HDEVINFO set, SP_DEVINFO_DATA *data,
+                         const DEVPROPKEY *key, WCHAR *out, DWORD capChars) {
+    DEVPROPTYPE type = 0; DWORD need = 0;
+    if (!SetupDiGetDevicePropertyW(set, data, key, &type, (PBYTE)out,
+                                   capChars * sizeof(WCHAR), &need, 0))
+        return 0;
+    if (type != DEVPROP_TYPE_STRING) return 0;
+    out[capChars - 1] = 0;
+    return out[0] != 0;
+}
+
+// Source 1: PnP Bluetooth battery property (what Windows Settings shows)
+static void scanPnp(Device *list, int *count) {
+    HDEVINFO set = SetupDiGetClassDevsW(NULL, L"BTHENUM", NULL,
+                                        DIGCF_PRESENT | DIGCF_ALLCLASSES);
+    if (set == INVALID_HANDLE_VALUE) return;
+    SP_DEVINFO_DATA data; data.cbSize = sizeof(data);
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(set, i, &data); i++) {
+        DEVPROPTYPE type = 0; DWORD need = 0; BYTE buf[8] = {0};
+        if (!SetupDiGetDevicePropertyW(set, &data, &KEY_BATTERY, &type,
+                                       buf, sizeof(buf), &need, 0))
+            continue;
+        int percent = -1;
+        if (type == DEVPROP_TYPE_BYTE) percent = buf[0];
+        else if (type == DEVPROP_TYPE_UINT32) percent = (int)*(DWORD *)buf;
+        else if (type == DEVPROP_TYPE_INT32) percent = *(int *)buf;
+        if (percent < 0 || percent > 100) continue;
+        WCHAR name[128] = L"";
+        if (!getPropString(set, &data, &KEY_FRIENDLY, name, 128)) continue;
+        int connected = -1;
+        DEVPROPTYPE ct = 0; BYTE cb[4] = {0}; DWORD cn = 0;
+        if (SetupDiGetDevicePropertyW(set, &data, &KEY_CONNECTED, &ct,
+                                      cb, sizeof(cb), &cn, 0) &&
+            ct == DEVPROP_TYPE_BOOLEAN)
+            connected = cb[0] ? 1 : 0;
+        int before = *count;
+        addDevice(list, count, name, percent, connected, 0, 0);
+        if (*count > before) g_diagPnp++;
+    }
+    SetupDiDestroyDeviceInfoList(set);
+}
+
+// ---------- Source 2: BLE GATT Battery Service ----------
+typedef struct { GUID ServiceUuid; USHORT AttributeHandle; } BthGattService;
+typedef struct {
+    GUID CharacteristicUuid; USHORT AttributeHandle;
+    USHORT CharacteristicValueHandle;
+    BOOLEAN IsBroadcastable, IsReadable, IsWritable, IsWritableWithoutResponse;
+    BOOLEAN IsSignedWritable, IsNotifiable, IsIndicatable, HasExtendedProperties;
+} BthGattChar;
+typedef struct { ULONG DataSize; UCHAR Data[1]; } BthGattValue;
+typedef HRESULT (WINAPI *PFN_GattServices)(HANDLE, USHORT, BthGattService *, USHORT *, ULONG);
+typedef HRESULT (WINAPI *PFN_GattChars)(HANDLE, BthGattService *, USHORT, BthGattChar *, USHORT *, ULONG);
+typedef HRESULT (WINAPI *PFN_GattValue)(HANDLE, BthGattChar *, ULONG, BthGattValue *, USHORT *, ULONG);
+
+static int guidEq(const GUID *a, const GUID *b) { return memcmp(a, b, sizeof(GUID)) == 0; }
+
+// walk up parents to find a human device name
+static void bleDeviceName(HDEVINFO set, SP_DEVINFO_DATA *data, WCHAR *out, DWORD cap) {
+    copyW(out, cap, tr(L"جهاز بلوتوث", L"Bluetooth device"));
+    WCHAR name[128] = L"";
+    SP_DEVINFO_DATA cur = *data;
+    HDEVINFO curSet = set;
+    int ownSet = 0;
+    for (int depth = 0; depth < 4; depth++) {
+        if (getPropString(curSet, &cur, &KEY_FRIENDLY, name, 128) &&
+            !containsI(name, L"Bluetooth LE") &&
+            !containsI(name, L"Generic Attribute") &&
+            !containsI(name, L"Battery Service") &&
+            !containsI(name, L"Bluetooth Low Energy")) {
+            copyW(out, cap, name);
+            break;
+        }
+        WCHAR parentId[256] = L"";
+        if (!getPropString(curSet, &cur, &KEY_PARENT, parentId, 256)) break;
+        HDEVINFO ns = SetupDiCreateDeviceInfoList(NULL, NULL);
+        if (ns == INVALID_HANDLE_VALUE) break;
+        SP_DEVINFO_DATA nd; nd.cbSize = sizeof(nd);
+        if (!SetupDiOpenDeviceInfoW(ns, parentId, NULL, 0, &nd)) {
+            SetupDiDestroyDeviceInfoList(ns);
+            break;
+        }
+        if (ownSet) SetupDiDestroyDeviceInfoList(curSet);
+        curSet = ns; cur = nd; ownSet = 1;
+    }
+    if (ownSet) SetupDiDestroyDeviceInfoList(curSet);
+}
+
+static void scanBle(Device *list, int *count) {
+    HMODULE dll = LoadLibraryW(L"BluetoothApis.dll");
+    if (!dll) return;
+    PFN_GattServices pServices = (PFN_GattServices)GetProcAddress(dll, "BluetoothGATTGetServices");
+    PFN_GattChars pChars = (PFN_GattChars)GetProcAddress(dll, "BluetoothGATTGetCharacteristics");
+    PFN_GattValue pValue = (PFN_GattValue)GetProcAddress(dll, "BluetoothGATTGetCharacteristicValue");
+    if (!pServices || !pChars || !pValue) { FreeLibrary(dll); return; }
+
+    static const GUID BAS = {0x0000180F,0x0000,0x1000,{0x80,0x00,0x00,0x80,0x5F,0x9B,0x34,0xFB}};
+    static const GUID BATLVL = {0x00002A19,0x0000,0x1000,{0x80,0x00,0x00,0x80,0x5F,0x9B,0x34,0xFB}};
+    HDEVINFO set = SetupDiGetClassDevsW(&BAS, NULL, NULL,
+                                        DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (set == INVALID_HANDLE_VALUE) { FreeLibrary(dll); return; }
+    SP_DEVICE_INTERFACE_DATA iface; iface.cbSize = sizeof(iface);
+    for (DWORD i = 0; SetupDiEnumDeviceInterfaces(set, NULL, &BAS, i, &iface); i++) {
+        DWORD need = 0;
+        SetupDiGetDeviceInterfaceDetailW(set, &iface, NULL, 0, &need, NULL);
+        if (need == 0 || need > 8192) continue;
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W *detail =
+            (SP_DEVICE_INTERFACE_DETAIL_DATA_W *)malloc(need);
+        if (!detail) continue;
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        SP_DEVINFO_DATA dev; dev.cbSize = sizeof(dev);
+        if (!SetupDiGetDeviceInterfaceDetailW(set, &iface, detail, need, NULL, &dev)) {
+            free(detail); continue;
+        }
+        WCHAR name[128];
+        bleDeviceName(set, &dev, name, 128);
+        HANDLE h = CreateFileW(detail->DevicePath, GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                               OPEN_EXISTING, 0, NULL);
+        free(detail);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        USHORT svcCount = 0;
+        pServices(h, 0, NULL, &svcCount, 0);
+        if (svcCount > 0 && svcCount < 64) {
+            BthGattService *svcs = (BthGattService *)calloc(svcCount, sizeof(BthGattService));
+            USHORT got = 0;
+            if (svcs && pServices(h, svcCount, svcs, &got, 0) == S_OK) {
+                for (USHORT s = 0; s < got; s++) {
+                    if (!guidEq(&svcs[s].ServiceUuid, &BAS)) continue;
+                    USHORT chCount = 0;
+                    pChars(h, &svcs[s], 0, NULL, &chCount, 0);
+                    if (chCount == 0 || chCount > 32) continue;
+                    BthGattChar *chs = (BthGattChar *)calloc(chCount, sizeof(BthGattChar));
+                    USHORT chGot = 0;
+                    if (chs && pChars(h, &svcs[s], chCount, chs, &chGot, 0) == S_OK) {
+                        for (USHORT c = 0; c < chGot; c++) {
+                            if (!guidEq(&chs[c].CharacteristicUuid, &BATLVL)) continue;
+                            BYTE vbuf[64] = {0};
+                            USHORT vNeed = 0;
+                            if (pValue(h, &chs[c], sizeof(vbuf),
+                                       (BthGattValue *)vbuf, &vNeed, 0) == S_OK) {
+                                BthGattValue *v = (BthGattValue *)vbuf;
+                                if (v->DataSize >= 1 && v->Data[0] <= 100) {
+                                    int before = *count;
+                                    addDevice(list, count, name, v->Data[0], 1, 0, 1);
+                                    if (*count > before) g_diagBle++;
+                                }
+                            }
+                        }
+                    }
+                    free(chs);
+                }
+            }
+            free(svcs);
+        }
+        CloseHandle(h);
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    FreeLibrary(dll);
+}
+
+// ---------- Source 3: XInput (Xbox controllers) ----------
+typedef struct { BYTE BatteryType; BYTE BatteryLevel; } XBattery;
+typedef DWORD (WINAPI *PFN_XBattery)(DWORD, BYTE, XBattery *);
+static void scanXinput(Device *list, int *count) {
+    static const WCHAR *dlls[] = {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll", NULL};
+    HMODULE dll = NULL; PFN_XBattery fn = NULL;
+    for (int i = 0; dlls[i] && !fn; i++) {
+        dll = LoadLibraryW(dlls[i]);
+        if (dll) fn = (PFN_XBattery)GetProcAddress(dll, "XInputGetBatteryInformation");
+        if (dll && !fn) { FreeLibrary(dll); dll = NULL; }
+    }
+    if (!fn) return;
+    static const int levels[] = {10, 30, 65, 100};
+    for (DWORD i = 0; i < 4; i++) {
+        XBattery b = {0, 0};
+        if (fn(i, 0 /*gamepad*/, &b) != ERROR_SUCCESS) continue;
+        if (b.BatteryType == 0 /*disconnected*/ || b.BatteryType == 1 /*wired*/)
+            continue;
+        if (b.BatteryLevel > 3) continue;
+        WCHAR name[64];
+        _snwprintf(name, 64, L"Xbox Controller %lu", (unsigned long)(i + 1));
+        int before = *count;
+        addDevice(list, count, name, levels[b.BatteryLevel], 1, 1, 2);
+        if (*count > before) g_diagXinput++;
+    }
+    FreeLibrary(dll);
+}
+
+// ---------- Source 4: Razer wireless (90-byte HID feature report) ----------
+// Protocol as documented by OpenRazer: class 0x07, id 0x80 battery (0-255),
+// id 0x84 charging. Read-only queries; no settings are written.
+typedef BOOLEAN (WINAPI *PFN_HidFeature)(HANDLE, PVOID, ULONG);
+static int razerQuery(HANDLE h, PFN_HidFeature setF, PFN_HidFeature getF,
+                      BYTE transId, BYTE cmdId, BYTE *arg1) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        BYTE buf[91]; memset(buf, 0, sizeof(buf));
+        buf[0] = 0;          // report id
+        buf[1] = 0;          // status
+        buf[2] = transId;    // transaction id
+        buf[6] = 2;          // data size
+        buf[7] = 0x07;       // command class: power
+        buf[8] = cmdId;      // command id
+        BYTE crc = 0;
+        for (int i = 3; i <= 88; i++) crc ^= buf[i];
+        buf[89] = crc;
+        if (!setF(h, buf, sizeof(buf))) return 0;
+        Sleep(150);
+        BYTE resp[91]; memset(resp, 0, sizeof(resp));
+        resp[0] = 0;
+        if (!getF(h, resp, sizeof(resp))) return 0;
+        if (resp[1] == 0x01) { Sleep(150); continue; } // busy, retry once
+        if (resp[1] != 0x02) return 0;                 // not OK
+        if (resp[7] != 0x07 || resp[8] != cmdId) return 0;
+        *arg1 = resp[10]; // arguments[1]
+        return 1;
+    }
+    return 0;
+}
+static const WCHAR *razerName(const WCHAR *path, WCHAR *fallback) {
+    // known PIDs (wired / receiver); name only, protocol is the same family
+    static const struct { const WCHAR *pid; const WCHAR *name; } known[] = {
+        {L"pid_00de", L"Razer Viper V3 Pro SE"}, {L"pid_00df", L"Razer Viper V3 Pro SE"},
+        {L"pid_00c0", L"Razer Viper V3 Pro"},    {L"pid_00c1", L"Razer Viper V3 Pro"},
+        {L"pid_00b8", L"Razer Viper V3 HyperSpeed"},
+        {L"pid_00a5", L"Razer Viper V2 Pro"},    {L"pid_00a6", L"Razer Viper V2 Pro"},
+        {L"pid_009c", L"Razer DeathAdder V3 Pro"}, {L"pid_009d", L"Razer DeathAdder V3 Pro"},
+        {L"pid_00b6", L"Razer Basilisk V3 Pro"}, {L"pid_00b7", L"Razer Basilisk V3 Pro"},
+        {L"pid_00b2", L"Razer Cobra Pro"},       {L"pid_00b3", L"Razer Cobra Pro"},
+        {NULL, NULL}
+    };
+    for (int i = 0; known[i].pid; i++)
+        if (containsI(path, known[i].pid)) return known[i].name;
+    return fallback;
+}
+static void scanRazer(Device *list, int *count) {
+    HMODULE hid = LoadLibraryW(L"hid.dll");
+    if (!hid) return;
+    PFN_HidFeature setF = (PFN_HidFeature)GetProcAddress(hid, "HidD_SetFeature");
+    PFN_HidFeature getF = (PFN_HidFeature)GetProcAddress(hid, "HidD_GetFeature");
+    if (!setF || !getF) { FreeLibrary(hid); return; }
+    static const GUID HID_GUID =
+        {0x4D1E55B2,0xF16F,0x11CF,{0x88,0xCB,0x00,0x11,0x11,0x00,0x00,0x30}};
+    HDEVINFO set = SetupDiGetClassDevsW(&HID_GUID, NULL, NULL,
+                                        DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (set == INVALID_HANDLE_VALUE) { FreeLibrary(hid); return; }
+    SP_DEVICE_INTERFACE_DATA iface; iface.cbSize = sizeof(iface);
+    for (DWORD i = 0; SetupDiEnumDeviceInterfaces(set, NULL, &HID_GUID, i, &iface); i++) {
+        DWORD need = 0;
+        SetupDiGetDeviceInterfaceDetailW(set, &iface, NULL, 0, &need, NULL);
+        if (need == 0 || need > 8192) continue;
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W *detail =
+            (SP_DEVICE_INTERFACE_DETAIL_DATA_W *)malloc(need);
+        if (!detail) continue;
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        SP_DEVINFO_DATA dev; dev.cbSize = sizeof(dev);
+        if (!SetupDiGetDeviceInterfaceDetailW(set, &iface, detail, need, NULL, &dev)) {
+            free(detail); continue;
+        }
+        if (!containsI(detail->DevicePath, L"vid_1532")) { free(detail); continue; }
+        WCHAR friendly[128] = L"Razer device";
+        getPropString(set, &dev, &KEY_FRIENDLY, friendly, 128);
+        const WCHAR *name = razerName(detail->DevicePath, friendly);
+        WCHAR pid[8] = L"";
+        {
+            const WCHAR *pp = detail->DevicePath;
+            for (; *pp; pp++) {
+                if ((pp[0] == L'p' || pp[0] == L'P') &&
+                    (pp[1] == L'i' || pp[1] == L'I') &&
+                    (pp[2] == L'd' || pp[2] == L'D') && pp[3] == L'_') {
+                    for (int k = 0; k < 4 && pp[4 + k]; k++) {
+                        WCHAR c = pp[4 + k];
+                        if (c >= L'A' && c <= L'F') c += 32;
+                        pid[k] = c;
+                    }
+                    break;
+                }
+            }
+        }
+        HANDLE h = CreateFileW(detail->DevicePath, 0,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                               OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE)
+            h = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                            OPEN_EXISTING, 0, NULL);
+        free(detail);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        BYTE level = 0;
+        // modern mice answer transaction 0x1f; older ones 0xff / 0x3f
+        static const BYTE transIds[] = {0x1f, 0xff, 0x3f};
+        int ok = 0;
+        for (int t = 0; t < 3 && !ok; t++)
+            ok = razerQuery(h, setF, getF, transIds[t], 0x80, &level);
+        if (ok) {
+            int percent = (level * 100 + 127) / 255;
+            int before = *count;
+            addDevice(list, count, name, percent, 1, 0, 2);
+            // find the entry (new or deduped) and attach charging + type
+            for (int j = 0; j < *count; j++) {
+                if (_wcsicmp(list[j].name, name) == 0) {
+                    copyW(list[j].pid, 8, pid);
+                    if (list[j].controlState == 0) list[j].controlState = 1;
+                    list[j].percent = percent;
+                    list[j].connected = 1;
+                    if (list[j].type == 0) list[j].type = 1;
+                    BYTE charging = 0;
+                    if (razerQuery(h, setF, getF, 0x1f, 0x84, &charging))
+                        list[j].charging = charging ? 1 : 0;
+                    break;
+                }
+            }
+            if (*count > before) g_diagRazer++;
+            CloseHandle(h);
+            // one answering interface per physical mouse is enough per name;
+            // other interfaces of the same mouse will dedupe by name anyway
+            continue;
+        }
+        CloseHandle(h);
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    FreeLibrary(hid);
+}
+
+// ---------- Razer mouse control (DPI / polling / power) ----------
+// Commands documented by OpenRazer & freenapse (MIT): class 0x04 DPI,
+// class 0x00 polling, class 0x07 power. Writes only to known PIDs,
+// always read back to verify.
+static int razerCmd(HANDLE h, PFN_HidFeature setF, PFN_HidFeature getF,
+                    BYTE cls, BYTE id, BYTE dataSize, const BYTE *args,
+                    BYTE *respArgs) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        BYTE buf[91]; memset(buf, 0, sizeof(buf));
+        buf[2] = 0x1f;
+        buf[6] = dataSize;
+        buf[7] = cls;
+        buf[8] = id;
+        if (args && dataSize) memcpy(buf + 9, args, dataSize);
+        BYTE crc = 0;
+        for (int i = 3; i <= 88; i++) crc ^= buf[i];
+        buf[89] = crc;
+        if (!setF(h, buf, sizeof(buf))) return 0;
+        Sleep(150);
+        BYTE resp[91]; memset(resp, 0, sizeof(resp));
+        if (!getF(h, resp, sizeof(resp))) return 0;
+        if (resp[1] == 0x01) { Sleep(150); continue; }
+        if (resp[1] != 0x02) return 0;
+        if (resp[7] != cls || resp[8] != id) return 0;
+        if (respArgs) memcpy(respArgs, resp + 9, 16);
+        return 1;
+    }
+    return 0;
+}
+typedef struct {
+    HANDLE h;
+    HMODULE hid;
+    PFN_HidFeature setF, getF;
+} RazerConn;
+static int razerOpenPid(const WCHAR *pid, RazerConn *c) {
+    memset(c, 0, sizeof(*c));
+    c->hid = LoadLibraryW(L"hid.dll");
+    if (!c->hid) return 0;
+    c->setF = (PFN_HidFeature)GetProcAddress(c->hid, "HidD_SetFeature");
+    c->getF = (PFN_HidFeature)GetProcAddress(c->hid, "HidD_GetFeature");
+    if (!c->setF || !c->getF) { FreeLibrary(c->hid); return 0; }
+    static const GUID HID_GUID =
+        {0x4D1E55B2,0xF16F,0x11CF,{0x88,0xCB,0x00,0x11,0x11,0x00,0x00,0x30}};
+    HDEVINFO set = SetupDiGetClassDevsW(&HID_GUID, NULL, NULL,
+                                        DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (set == INVALID_HANDLE_VALUE) { FreeLibrary(c->hid); return 0; }
+    SP_DEVICE_INTERFACE_DATA iface; iface.cbSize = sizeof(iface);
+    int found = 0;
+    for (DWORD i = 0;
+         SetupDiEnumDeviceInterfaces(set, NULL, &HID_GUID, i, &iface); i++) {
+        DWORD need = 0;
+        SetupDiGetDeviceInterfaceDetailW(set, &iface, NULL, 0, &need, NULL);
+        if (need == 0 || need > 8192) continue;
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W *detail =
+            (SP_DEVICE_INTERFACE_DETAIL_DATA_W *)malloc(need);
+        if (!detail) continue;
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (!SetupDiGetDeviceInterfaceDetailW(set, &iface, detail, need,
+                                              NULL, NULL)) {
+            free(detail); continue;
+        }
+        WCHAR needle[32];
+        _snwprintf(needle, 32, L"vid_1532&pid_%s", pid);
+        if (!containsI(detail->DevicePath, needle)) { free(detail); continue; }
+        HANDLE h = CreateFileW(detail->DevicePath, 0,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                               OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE)
+            h = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                            OPEN_EXISTING, 0, NULL);
+        free(detail);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        BYTE args[16] = {0};
+        if (razerCmd(h, c->setF, c->getF, 0x07, 0x80, 2, NULL, args)) {
+            c->h = h; found = 1; break;
+        }
+        CloseHandle(h);
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    if (!found) FreeLibrary(c->hid);
+    return found;
+}
+static void razerClose(RazerConn *c) {
+    if (c->h) CloseHandle(c->h);
+    if (c->hid) FreeLibrary(c->hid);
+    memset(c, 0, sizeof(*c));
+}
+static WCHAR g_mouseStatus[160] = L"";
+static void mouseReadAll(Device *d) {
+    RazerConn c;
+    if (!razerOpenPid(d->pid, &c)) {
+        copyW(g_mouseStatus, 160,
+              tr(L"ما رد الماوس، حرّكه وأغلق Synapse ثم جرّب",
+                 L"Mouse did not answer; move it, close Synapse, retry"));
+        return;
+    }
+    BYTE a[16];
+    if (razerCmd(c.h, c.setF, c.getF, 0x04, 0x85, 7, NULL, a))
+        d->dpi = (a[1] << 8) | a[2];
+    if (razerCmd(c.h, c.setF, c.getF, 0x00, 0x85, 1, NULL, a))
+        d->polling = a[0] == 0x01 ? 1000 : a[0] == 0x02 ? 500
+                     : a[0] == 0x08 ? 125 : 0;
+    if (razerCmd(c.h, c.setF, c.getF, 0x07, 0x83, 2, NULL, a))
+        d->idleSec = (a[0] << 8) | a[1];
+    if (razerCmd(c.h, c.setF, c.getF, 0x07, 0x81, 1, NULL, a))
+        d->lowThr = (a[0] * 100 + 127) / 255;
+    razerClose(&c);
+    if (d->dpi > 0 && d->controlState < 2) {
+        d->controlState = 2;
+        saveDeviceSettings(d);
+    }
+    copyW(g_mouseStatus, 160,
+          tr(L"انقرأت القيم من الماوس نفسه",
+             L"Values read from the mouse itself"));
+}
+static void mouseWrite(Device *d, BYTE cls, BYTE id, BYTE dataSize,
+                       const BYTE *args, const WCHAR *what,
+                       int verifyKind, int verifyValue) {
+    RazerConn c;
+    if (!razerOpenPid(d->pid, &c)) {
+        copyW(g_mouseStatus, 160,
+              tr(L"ما رد الماوس، حرّكه وأغلق Synapse ثم جرّب",
+                 L"Mouse did not answer; move it, close Synapse, retry"));
+        return;
+    }
+    BYTE a[16];
+    int ok = razerCmd(c.h, c.setF, c.getF, cls, id, dataSize, args, a);
+    razerClose(&c);
+    if (ok) {
+        mouseReadAll(d); // verify by reading back, send success is not proof
+        int actual = verifyKind == 0 ? d->dpi : verifyKind == 1 ? d->polling
+                     : verifyKind == 2 ? d->idleSec : d->lowThr;
+        if (actual == verifyValue) {
+            if (d->controlState < 3) {
+                d->controlState = 3;
+                saveDeviceSettings(d);
+            }
+            _snwprintf(g_mouseStatus, 160,
+                       tr(L"تأكد %s بإعادة القراءة من الماوس",
+                          L"%s verified by reading back"),
+                       what);
+        } else {
+            _snwprintf(g_mouseStatus, 160,
+                       tr(L"أُرسل %s لكن إعادة القراءة أعطت %d، غير مؤكد",
+                          L"%s sent but read-back gave %d, unverified"),
+                       what, actual);
+        }
+        logEvent(g_mouseStatus);
+    } else {
+        _snwprintf(g_mouseStatus, 160, tr(L"رفض الماوس كتابة %s",
+                                          L"Mouse rejected %s"), what);
+    }
+}
+
+typedef struct {
+    int idx, isWrite, verifyKind, verifyValue;
+    BYTE cls, id, dataSize, args[7];
+    WCHAR what[64];
+} MouseOp;
+static DWORD WINAPI mouseThread(LPVOID arg) {
+    MouseOp *op = (MouseOp *)arg;
+    if (op->idx >= 0 && op->idx < g_count) {
+        Device *d = &g_dev[op->idx];
+        if (op->isWrite)
+            mouseWrite(d, op->cls, op->id, op->dataSize, op->args, op->what,
+                       op->verifyKind, op->verifyValue);
+        else
+            mouseReadAll(d);
+    }
+    free(op);
+    InterlockedExchange(&g_mouseBusy, 0);
+    if (g_hwnd) PostMessageW(g_hwnd, WM_MOUSE_DONE, 0, 0);
+    return 0;
+}
+static void mouseAsync(int idx, int isWrite, BYTE cls, BYTE id,
+                       BYTE dataSize, const BYTE *args, const WCHAR *what,
+                       int verifyKind, int verifyValue) {
+    if (InterlockedCompareExchange(&g_mouseBusy, 1, 0) != 0) return;
+    MouseOp *op = (MouseOp *)calloc(1, sizeof(MouseOp));
+    if (!op) { InterlockedExchange(&g_mouseBusy, 0); return; }
+    op->idx = idx; op->isWrite = isWrite;
+    op->cls = cls; op->id = id; op->dataSize = dataSize;
+    if (args && dataSize) memcpy(op->args, args, dataSize);
+    copyW(op->what, 64, what ? what : L"");
+    op->verifyKind = verifyKind; op->verifyValue = verifyValue;
+    copyW(g_mouseStatus, 160,
+          tr(L"جارٍ التواصل مع الماوس...", L"Talking to the mouse..."));
+    HANDLE t = CreateThread(NULL, 0, mouseThread, op, 0, NULL);
+    if (t) CloseHandle(t);
+    else { free(op); InterlockedExchange(&g_mouseBusy, 0); }
+    if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+}
+
+// ---------- per-device settings (registry) ----------
+static void deviceKey(const WCHAR *name, WCHAR *out, size_t cap) {
+    _snwprintf(out, cap, L"Software\\WirelessBatteryMonitor\\Devices\\");
+    size_t used = wcslen(out);
+    for (size_t i = 0; name[i] && used + 1 < cap; i++) {
+        WCHAR c = name[i];
+        if (!((c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') ||
+              (c >= L'0' && c <= L'9') || c == L' ' || c == L'-' || c == L'_'))
+            c = L'_';
+        out[used++] = c;
+    }
+    out[used] = 0;
+}
+static DWORD regDword(HKEY k, const WCHAR *name, DWORD def) {
+    DWORD v = def, sz = sizeof(v);
+    if (RegQueryValueExW(k, name, NULL, NULL, (BYTE *)&v, &sz) != ERROR_SUCCESS)
+        return def;
+    return v;
+}
+static void loadDeviceSettings(Device *d) {
+    WCHAR key[256]; deviceKey(d->name, key, 256);
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_READ, &k) != ERROR_SUCCESS)
+        return;
+    WCHAR dn[128]; DWORD sz = sizeof(dn);
+    if (RegQueryValueExW(k, L"DisplayName", NULL, NULL, (BYTE *)dn, &sz) ==
+            ERROR_SUCCESS && dn[0])
+        copyW(d->displayName, 128, dn);
+    d->colorIdx = (int)regDword(k, L"Color", 0) % 6;
+    d->shapeOverride = (int)regDword(k, L"Shape", (DWORD)-1);
+    d->threshold = (int)regDword(k, L"Threshold", (DWORD)-1);
+    d->alertOff = regDword(k, L"AlertOff", 0) ? 1 : 0;
+    d->pinned = regDword(k, L"Pinned", 0) ? 1 : 0;
+    d->hidden = regDword(k, L"Hidden", 0) ? 1 : 0;
+    d->controlState = (int)regDword(k, L"ControlState", d->pid[0] ? 1 : 0);
+    for (int i = 0; i < 5; i++) {
+        WCHAR kn[16]; _snwprintf(kn, 16, L"Stage%d", i);
+        int v = (int)regDword(k, kn, (DWORD)d->stages[i]);
+        if (v >= 100 && v <= 35000) d->stages[i] = v;
+    }
+    RegCloseKey(k);
+}
+static void saveDeviceSettings(Device *d) {
+    WCHAR key[256]; deviceKey(d->name, key, 256);
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, key, 0, NULL, 0, KEY_WRITE, NULL,
+                        &k, NULL) != ERROR_SUCCESS)
+        return;
+    RegSetValueExW(k, L"DisplayName", 0, REG_SZ, (BYTE *)d->displayName,
+                   (DWORD)((wcslen(d->displayName) + 1) * sizeof(WCHAR)));
+    struct { const WCHAR *n; DWORD v; } vals[] = {
+        {L"Color", (DWORD)d->colorIdx}, {L"Shape", (DWORD)d->shapeOverride},
+        {L"Threshold", (DWORD)d->threshold},
+        {L"AlertOff", (DWORD)d->alertOff}, {L"Pinned", (DWORD)d->pinned},
+        {L"Hidden", (DWORD)d->hidden},
+        {L"ControlState", (DWORD)d->controlState},
+        {L"Stage0", (DWORD)d->stages[0]}, {L"Stage1", (DWORD)d->stages[1]},
+        {L"Stage2", (DWORD)d->stages[2]}, {L"Stage3", (DWORD)d->stages[3]},
+        {L"Stage4", (DWORD)d->stages[4]}};
+    for (int i = 0; i < 12; i++)
+        RegSetValueExW(k, vals[i].n, 0, REG_DWORD, (BYTE *)&vals[i].v,
+                       sizeof(DWORD));
+    RegCloseKey(k);
+}
+static int effType(Device *d) {
+    return d->shapeOverride >= 0 ? d->shapeOverride : d->type;
+}
+static int effThreshold(Device *d) {
+    return d->threshold >= 0 ? d->threshold : g_threshold;
+}
+
+// ---------- history, logs, export ----------
+static WCHAR g_log[40][160];
+static int g_logCount = 0;
+static void logEvent(const WCHAR *text) {
+    SYSTEMTIME st; GetLocalTime(&st);
+    if (g_logCount == 40) {
+        memmove(g_log, g_log[1], sizeof(g_log[0]) * 39);
+        g_logCount = 39;
+    }
+    _snwprintf(g_log[g_logCount], 160, L"%02d:%02d  %s",
+               st.wHour, st.wMinute, text);
+    g_logCount++;
+}
+static void appDataDir(WCHAR *out, size_t cap) {
+    DWORD n = GetEnvironmentVariableW(L"APPDATA", out, (DWORD)cap);
+    if (n == 0 || n >= cap) copyW(out, cap, L".");
+    wcsncat(out, L"\\WATTLY", cap - wcslen(out) - 1);
+    CreateDirectoryW(out, NULL);
+}
+static void historyPath(WCHAR *out, size_t cap) {
+    appDataDir(out, cap);
+    wcsncat(out, L"\\history.csv", cap - wcslen(out) - 1);
+}
+static void recordHistory(void) {
+    static WCHAR lastName[MAX_DEVICES][128];
+    static int lastPct[MAX_DEVICES], lastCount = 0;
+    static long long lastTime = 0;
+    long long now = (long long)time(NULL);
+    int changed = (now - lastTime > 600);
+    for (int i = 0; i < g_count && !changed; i++) {
+        int found = 0;
+        for (int j = 0; j < lastCount; j++)
+            if (_wcsicmp(lastName[j], g_dev[i].name) == 0) {
+                found = 1;
+                if (lastPct[j] != g_dev[i].percent) changed = 1;
+            }
+        if (!found) changed = 1;
+    }
+    if (!changed) return;
+    lastTime = now;
+    lastCount = g_count;
+    for (int i = 0; i < g_count; i++) {
+        copyW(lastName[i], 128, g_dev[i].name);
+        lastPct[i] = g_dev[i].percent;
+    }
+    WCHAR path[MAX_PATH]; historyPath(path, MAX_PATH);
+    HANDLE f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD wr;
+    if (GetFileSize(f, NULL) == 0) {
+        const char *hdr = "timestamp,device,percent,charging,connected\n";
+        WriteFile(f, hdr, (DWORD)strlen(hdr), &wr, NULL);
+    }
+    for (int i = 0; i < g_count; i++) {
+        if (g_dev[i].percent < 0) continue;
+        char name[256] = "";
+        WideCharToMultiByte(CP_UTF8, 0, g_dev[i].name, -1, name,
+                            sizeof(name), NULL, NULL);
+        for (char *c = name; *c; c++) if (*c == ',') *c = ' ';
+        char line[400];
+        _snprintf(line, sizeof(line), "%lld,%s,%d,%d,%d\n", now, name,
+                  g_dev[i].percent, g_dev[i].charging == 1 ? 1 : 0,
+                  g_dev[i].connected == 1 ? 1 : 0);
+        WriteFile(f, line, (DWORD)strlen(line), &wr, NULL);
+    }
+    CloseHandle(f);
+}
+static void exportHistory(int asJson) {
+    WCHAR src[MAX_PATH]; historyPath(src, MAX_PATH);
+    WCHAR dst[MAX_PATH];
+    GetModuleFileNameW(NULL, dst, MAX_PATH);
+    WCHAR *slash = wcsrchr(dst, L'\\');
+    if (slash)
+        copyW(slash + 1, MAX_PATH - (slash + 1 - dst),
+              asJson ? L"wattly-history.json" : L"wattly-history.csv");
+    if (!asJson) {
+        if (CopyFileW(src, dst, FALSE))
+            logEvent(tr(L"تم تصدير السجل CSV", L"History exported as CSV"));
+        return;
+    }
+    HANDLE in = CreateFileW(src, GENERIC_READ, FILE_SHARE_READ, NULL,
+                            OPEN_EXISTING, 0, NULL);
+    if (in == INVALID_HANDLE_VALUE) return;
+    DWORD size = GetFileSize(in, NULL);
+    if (size > 16 * 1024 * 1024) { CloseHandle(in); return; }
+    char *buf = (char *)malloc(size + 1);
+    DWORD rd = 0;
+    ReadFile(in, buf, size, &rd, NULL);
+    CloseHandle(in);
+    buf[rd] = 0;
+    HANDLE out = CreateFileW(dst, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                             FILE_ATTRIBUTE_NORMAL, NULL);
+    if (out == INVALID_HANDLE_VALUE) { free(buf); return; }
+    DWORD wr;
+    WriteFile(out, "[\n", 2, &wr, NULL);
+    int first = 1;
+    char *save = NULL;
+    for (char *line = strtok_s(buf, "\r\n", &save); line;
+         line = strtok_s(NULL, "\r\n", &save)) {
+        long long ts; char name[256]; int pct, chg, conn;
+        if (sscanf(line, "%lld,%255[^,],%d,%d,%d", &ts, name, &pct, &chg,
+                   &conn) != 5)
+            continue;
+        char json[512];
+        _snprintf(json, sizeof(json),
+                  "%s{\"timestamp\":%lld,\"device\":\"%s\",\"percent\":%d,"
+                  "\"charging\":%s,\"connected\":%s}",
+                  first ? "" : ",\n", ts, name, pct,
+                  chg ? "true" : "false", conn ? "true" : "false");
+        WriteFile(out, json, (DWORD)strlen(json), &wr, NULL);
+        first = 0;
+    }
+    WriteFile(out, "\n]\n", 3, &wr, NULL);
+    CloseHandle(out);
+    free(buf);
+    logEvent(tr(L"تم تصدير السجل JSON", L"History exported as JSON"));
+}
+
+// Wired HID keyboards/mice: shown as connected, no battery to read.
+static void scanWired(Device *list, int *count) {
+    static const GUID HID_CLASS =
+        {0x745A17A0,0x74D3,0x11D0,{0xB6,0xFE,0x00,0xA0,0xC9,0x0F,0x57,0xDA}};
+    HDEVINFO set = SetupDiGetClassDevsW(&HID_CLASS, NULL, NULL,
+                                        DIGCF_PRESENT);
+    if (set == INVALID_HANDLE_VALUE) return;
+    SP_DEVINFO_DATA data; data.cbSize = sizeof(data);
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(set, i, &data); i++) {
+        WCHAR name[128] = L"";
+        if (!getPropString(set, &data, &KEY_FRIENDLY, name, 128)) {
+            DWORD type = 0;
+            SetupDiGetDeviceRegistryPropertyW(
+                set, &data, SPDRP_DEVICEDESC, &type, (PBYTE)name,
+                sizeof(name), NULL);
+        }
+        if (!name[0]) continue;
+        int kb = containsI(name, L"keyboard") || containsI(name, L"ajazz");
+        int ms = containsI(name, L"mouse");
+        if (!kb && !ms) continue;
+        if (containsI(name, L"razer")) continue; // Razer scan owns it
+        int dup = 0;
+        for (int j = 0; j < *count; j++)
+            if (_wcsicmp(list[j].name, name) == 0) dup = 1;
+        if (dup) continue;
+        addDevice(list, count, name, -1, 1, 0, 4);
+        if (*count > 0) list[*count - 1].type = kb ? 2 : 1;
+    }
+    SetupDiDestroyDeviceInfoList(set);
+}
+
+// ---------- refresh ----------
+static void scanAll(Device *fresh, int *n) {
+    *n = 0;
+    g_diagPnp = g_diagBle = g_diagXinput = g_diagRazer = 0;
+    scanPnp(fresh, n);
+    scanBle(fresh, n);
+    scanXinput(fresh, n);
+    scanRazer(fresh, n);
+    scanWired(fresh, n);
+}
+static void mergeFresh(Device *fresh, int n) {
+    // keep low-battery notification state; reset when charged above threshold
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < g_count; j++) {
+            if (_wcsicmp(fresh[i].name, g_dev[j].name) == 0) {
+                fresh[i].notifiedLow =
+                    (fresh[i].percent <= effThreshold(&fresh[i]))
+                        ? g_dev[j].notifiedLow : 0;
+                fresh[i].prevCharging = g_dev[j].charging;
+                fresh[i].prevConnected = g_dev[j].connected;
+                fresh[i].dpi = g_dev[j].dpi;
+                fresh[i].polling = g_dev[j].polling;
+                fresh[i].idleSec = g_dev[j].idleSec;
+                fresh[i].lowThr = g_dev[j].lowThr;
+                for (int k2 = 0; k2 < 5; k2++) fresh[i].stages[k2] = g_dev[j].stages[k2];
+                if (g_dev[j].controlState > fresh[i].controlState)
+                    fresh[i].controlState = g_dev[j].controlState;
+                break;
+            }
+        }
+    }
+    for (int i = 0; i < n; i++) loadDeviceSettings(&fresh[i]);
+    memcpy(g_dev, fresh, sizeof(Device) * n);
+    g_count = n;
+}
+static void refreshDevices(void) {
+    Device fresh[MAX_DEVICES];
+    int n = 0;
+    scanAll(fresh, &n);
+    mergeFresh(fresh, n);
+}
+static DWORD WINAPI scanThread(LPVOID arg) {
+    (void)arg;
+    scanAll(g_fresh, &g_freshN);
+    InterlockedExchange(&g_scanBusy, 0);
+    if (g_hwnd) PostMessageW(g_hwnd, WM_SCAN_DONE, 0, 0);
+    return 0;
+}
+
+static int lowestPercent(void) {
+    for (int i = 0; i < g_count; i++)
+        if (g_dev[i].pinned && !g_dev[i].hidden && g_dev[i].percent >= 0)
+            return g_dev[i].percent;
+    int low = -1;
+    for (int i = 0; i < g_count; i++) {
+        if (g_dev[i].connected == 0 || g_dev[i].hidden ||
+            g_dev[i].percent < 0) continue;
+        if (low < 0 || g_dev[i].percent < low) low = g_dev[i].percent;
+    }
+    if (low < 0)
+        for (int i = 0; i < g_count; i++)
+            if (!g_dev[i].hidden) { low = g_dev[i].percent; break; }
+    return low;
+}
+static COLORREF levelColor(int p) {
+    if (p < 0) return RGB(150, 150, 155);
+    if (p <= 20) return RGB(255, 59, 48);
+    if (p <= 40) return RGB(255, 170, 0);
+    return RGB(52, 199, 89);
+}
+
+// ---------- dynamic tray icon: big number + bar ----------
+static HICON makeTrayIcon(int percent) {
+    const int W = 32, H = 32;
+    HDC dc = CreateCompatibleDC(NULL);
+    BITMAPINFO bi; memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    void *bits = NULL;
+    HBITMAP color = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    HBITMAP mask = CreateBitmap(W, H, 1, 1, NULL);
+    HGDIOBJ old = SelectObject(dc, color);
+    // transparent background
+    memset(bits, 0, W * H * 4);
+    SetBkMode(dc, TRANSPARENT);
+    COLORREF col = levelColor(percent);
+    if (percent >= 0) {
+        WCHAR txt[8];
+        _snwprintf(txt, 8, L"%d", percent);
+        int fontSize = (percent >= 100) ? 15 : 20;
+        HFONT font = CreateFontW(-fontSize, 0, 0, 0, FW_BOLD, 0, 0, 0,
+                                 DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY,
+                                 DEFAULT_PITCH, L"Segoe UI");
+        HGDIOBJ of = SelectObject(dc, font);
+        SetTextColor(dc, col);
+        RECT r = {0, 0, W, 24};
+        DrawTextW(dc, txt, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, of); DeleteObject(font);
+        // bar
+        HBRUSH bg = CreateSolidBrush(RGB(70, 70, 75));
+        RECT bar = {2, 26, 30, 30};
+        FillRect(dc, &bar, bg); DeleteObject(bg);
+        HBRUSH fg = CreateSolidBrush(col);
+        RECT fill = {2, 26, 2 + (28 * percent) / 100, 30};
+        if (fill.right > fill.left) FillRect(dc, &fill, fg);
+        DeleteObject(fg);
+    } else {
+        HPEN pen = CreatePen(PS_SOLID, 2, RGB(170, 170, 175));
+        HGDIOBJ op = SelectObject(dc, pen);
+        HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        RoundRect(dc, 3, 10, 26, 23, 4, 4);
+        RECT cap = {26, 14, 29, 19};
+        HBRUSH br = CreateSolidBrush(RGB(170, 170, 175));
+        FillRect(dc, &cap, br); DeleteObject(br);
+        SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(pen);
+    }
+    // GDI text/fills write alpha=0; force alpha=255 where pixel is non-black
+    DWORD *px = (DWORD *)bits;
+    for (int i = 0; i < W * H; i++)
+        if (px[i] & 0x00FFFFFF) px[i] |= 0xFF000000;
+    SelectObject(dc, old);
+    ICONINFO ii; memset(&ii, 0, sizeof(ii));
+    ii.fIcon = TRUE; ii.hbmColor = color; ii.hbmMask = mask;
+    HICON icon = CreateIconIndirect(&ii);
+    DeleteObject(color); DeleteObject(mask); DeleteDC(dc);
+    return icon;
+}
+
+static void updateTray(void) {
+    int low = lowestPercent();
+    HICON icon = makeTrayIcon(low);
+    if (icon) {
+        if (g_trayIcon) DestroyIcon(g_trayIcon);
+        g_trayIcon = icon;
+        g_nid.hIcon = icon;
+    }
+    g_nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+    if (g_count == 0) {
+        copyW(g_nid.szTip, 128, tr(L"بطارية الأجهزة: لا أجهزة ظاهرة", L"Device battery: none found"));
+    } else {
+        WCHAR tip[128] = L""; size_t used = 0;
+        for (int i = 0; i < g_count && used < 100; i++) {
+            if (g_dev[i].hidden) continue;
+            WCHAR line[80];
+            _snwprintf(line, 80, L"%s%s: %s%d%%%s",
+                       used ? L"\n" : L"", g_dev[i].displayName,
+                       g_dev[i].approx ? L"~" : L"", g_dev[i].percent,
+                       g_dev[i].connected == 0 ? tr(L" (غير متصل)", L" (disconnected)") : L"");
+            wcsncat(tip, line, 127 - wcslen(tip));
+            used = wcslen(tip);
+        }
+        copyW(g_nid.szTip, 128, tip);
+    }
+    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+}
+
+static int foregroundFullscreen(void) {
+    HWND fg = GetForegroundWindow();
+    if (!fg || fg == g_hwnd) return 0;
+    WCHAR cls[64] = L"";
+    GetClassNameW(fg, cls, 64);
+    if (_wcsicmp(cls, L"Progman") == 0 || _wcsicmp(cls, L"WorkerW") == 0)
+        return 0;
+    RECT wr, mr;
+    if (!GetWindowRect(fg, &wr)) return 0;
+    HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi; mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return 0;
+    mr = mi.rcMonitor;
+    return wr.left <= mr.left && wr.top <= mr.top &&
+           wr.right >= mr.right && wr.bottom >= mr.bottom;
+}
+static void balloon(const WCHAR *title, const WCHAR *body, DWORD flags) {
+    g_nid.uFlags = NIF_INFO;
+    g_nid.dwInfoFlags = flags;
+    copyW(g_nid.szInfoTitle, 64, title);
+    copyW(g_nid.szInfo, 256, body);
+    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    g_nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+}
+static void checkLowBattery(void) {
+    if (!g_notifyEnabled) return;
+    int quiet = g_quietFs && foregroundFullscreen();
+    for (int i = 0; i < g_count; i++) {
+        Device *d = &g_dev[i];
+        if (d->hidden || d->alertOff) continue;
+        WCHAR body[256];
+        if (g_disconnectNotify && !quiet && d->prevConnected == 1 &&
+            d->connected == 0) {
+            _snwprintf(body, 256,
+                       tr(L"%s انقطع اتصالها", L"%s disconnected"),
+                       d->displayName);
+            balloon(tr(L"انقطع الاتصال", L"Disconnected"), body, NIIF_WARNING);
+            logEvent(body);
+            d->prevConnected = d->connected;
+            return;
+        }
+        if (g_fullNotify && d->prevCharging == 1 && d->charging == 0 &&
+            d->percent >= 95) {
+            _snwprintf(body, 256,
+                       tr(L"%s اكتمل شحنها (%d%%)", L"%s is fully charged (%d%%)"),
+                       d->displayName, d->percent);
+            balloon(tr(L"اكتمل الشحن", L"Fully charged"), body, NIIF_INFO);
+            d->prevCharging = d->charging;
+            return;
+        }
+        if (!quiet && d->connected == 1 && d->percent >= 0 &&
+            d->percent <= effThreshold(d) && !d->notifiedLow) {
+            d->notifiedLow = 1;
+            _snwprintf(body, 256,
+                       tr(L"%s وصلت %d%% - اشحنها قريبًا",
+                          L"%s is at %d%% - charge it soon"),
+                       d->displayName, d->percent);
+            balloon(tr(L"بطارية منخفضة", L"Low battery"), body, NIIF_WARNING);
+            return; // one balloon per refresh
+        }
+    }
+}
+
+// ---------- settings / autostart ----------
+static int autostartEnabled(void) {
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &k) != ERROR_SUCCESS)
+        return 0;
+    int ok = RegQueryValueExW(k, L"WATTLY", NULL, NULL, NULL, NULL) == ERROR_SUCCESS ||
+             RegQueryValueExW(k, L"WirelessBatteryMonitor", NULL, NULL, NULL, NULL) == ERROR_SUCCESS;
+    RegCloseKey(k);
+    return ok;
+}
+static void setAutostart(int on) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, NULL, 0,
+        KEY_WRITE, NULL, &k, NULL) != ERROR_SUCCESS) return;
+    if (on) {
+        WCHAR path[MAX_PATH], cmd[MAX_PATH + 16];
+        GetModuleFileNameW(NULL, path, MAX_PATH);
+        _snwprintf(cmd, MAX_PATH + 16, L"\"%s\" /tray", path);
+        RegSetValueExW(k, L"WATTLY", 0, REG_SZ,
+                       (BYTE *)cmd, (DWORD)((wcslen(cmd) + 1) * sizeof(WCHAR)));
+    } else {
+        RegDeleteValueW(k, L"WATTLY");
+        RegDeleteValueW(k, L"WirelessBatteryMonitor");
+    }
+    RegCloseKey(k);
+}
+static void loadSettings(void) {
+    HKEY k; DWORD v = 1, sz = sizeof(v);
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\WirelessBatteryMonitor",
+                      0, KEY_READ, &k) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(k, L"NotifyLow", NULL, NULL, (BYTE *)&v, &sz) == ERROR_SUCCESS)
+            g_notifyEnabled = v ? 1 : 0;
+        v = 0; sz = sizeof(v);
+        if (RegQueryValueExW(k, L"Language", NULL, NULL, (BYTE *)&v, &sz) == ERROR_SUCCESS)
+            g_langSetting = (int)v;
+        g_threshold = (int)regDword(k, L"Threshold", 20);
+        if (g_threshold < 5 || g_threshold > 50) g_threshold = 20;
+        g_quietFs = regDword(k, L"QuietFullscreen", 1) ? 1 : 0;
+        g_fullNotify = regDword(k, L"FullNotify", 1) ? 1 : 0;
+        g_disconnectNotify = regDword(k, L"DisconnectNotify", 1) ? 1 : 0;
+        g_mode = (int)regDword(k, L"Mode", 1) % 3;
+        g_theme = (int)regDword(k, L"Theme", 0) % 4;
+        g_overlayOn = regDword(k, L"OverlayOn", 1) ? 1 : 0;
+        g_overlayPos = (int)regDword(k, L"OverlayPos", 1) % 4;
+        g_overlayShape = (int)regDword(k, L"OverlayShape", 0) % 4;
+        g_refreshSec = (int)regDword(k, L"RefreshSec", 60);
+        if (g_refreshSec != 30 && g_refreshSec != 60 &&
+            g_refreshSec != 120 && g_refreshSec != 300)
+            g_refreshSec = 60;
+        RegCloseKey(k);
+    }
+}
+static void saveSettings(void) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\WirelessBatteryMonitor",
+                        0, NULL, 0, KEY_WRITE, NULL, &k, NULL) == ERROR_SUCCESS) {
+        DWORD v = g_notifyEnabled ? 1 : 0;
+        RegSetValueExW(k, L"NotifyLow", 0, REG_DWORD, (BYTE *)&v, sizeof(v));
+        v = (DWORD)g_langSetting;
+        RegSetValueExW(k, L"Language", 0, REG_DWORD, (BYTE *)&v, sizeof(v));
+        struct { const WCHAR *n; DWORD v; } extra[] = {
+            {L"Threshold", (DWORD)g_threshold},
+            {L"QuietFullscreen", (DWORD)g_quietFs},
+            {L"FullNotify", (DWORD)g_fullNotify},
+            {L"DisconnectNotify", (DWORD)g_disconnectNotify},
+            {L"RefreshSec", (DWORD)g_refreshSec},
+            {L"Mode", (DWORD)g_mode}, {L"Theme", (DWORD)g_theme},
+            {L"OverlayOn", (DWORD)g_overlayOn},
+            {L"OverlayPos", (DWORD)g_overlayPos},
+            {L"OverlayShape", (DWORD)g_overlayShape}};
+        for (int i = 0; i < 10; i++)
+            RegSetValueExW(k, extra[i].n, 0, REG_DWORD,
+                           (BYTE *)&extra[i].v, sizeof(DWORD));
+        RegCloseKey(k);
+    }
+}
+
+static void writeDiagnostic(void) {
+    WCHAR path[MAX_PATH];
+    GetModuleFileNameW(NULL, path, MAX_PATH);
+    WCHAR *slash = wcsrchr(path, L'\\');
+    if (slash) copyW(slash + 1, MAX_PATH - (slash + 1 - path), L"battery-report.txt");
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    WORD bom = 0xFEFF; DWORD wr;
+    WriteFile(f, &bom, 2, &wr, NULL);
+    WCHAR buf[512];
+    _snwprintf(buf, 512,
+        L"WATTLY — تقرير تشخيص\r\n"
+        L"أجهزة من بلوتوث (PnP): %d\r\nأجهزة BLE: %d\r\nيد تحكم Xbox: %d\r\n\r\n",
+        g_diagPnp, g_diagBle, g_diagXinput);
+    WriteFile(f, buf, (DWORD)(wcslen(buf) * 2), &wr, NULL);
+    if (g_count == 0) {
+        const WCHAR *m = L"لا أجهزة تعرض بطاريتها لويندوز حاليًا.\r\n"
+            L"تأكد أن الجهاز متصل، وأن نسبة بطاريته تظهر في إعدادات ويندوز > بلوتوث والأجهزة.\r\n"
+            L"بعض أجهزة الدونجل الخاص (Logitech/Razer) لا تعرض بطاريتها لويندوز أصلًا.\r\n";
+        WriteFile(f, m, (DWORD)(wcslen(m) * 2), &wr, NULL);
+    }
+    for (int i = 0; i < g_count; i++) {
+        _snwprintf(buf, 512, L"- %s: %s%d%% [%s]%s\r\n", g_dev[i].name,
+                   g_dev[i].approx ? L"~" : L"", g_dev[i].percent,
+                   sourceText(g_dev[i].source),
+                   g_dev[i].connected == 0 ? L" (غير متصل، آخر نسبة)" : L"");
+        WriteFile(f, buf, (DWORD)(wcslen(buf) * 2), &wr, NULL);
+    }
+    CloseHandle(f);
+    ShellExecuteW(NULL, L"open", path, NULL, NULL, SW_SHOWNORMAL);
+}
+
+// ---------- window painting (Windows 11 Fluent dark) ----------
+static HFONT makeFont(int size, int bold) {
+    return CreateFontW(-S(size), 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, 0, 0, 0,
+                       DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
+                       DEFAULT_PITCH, L"Segoe UI");
+}
+static void fillRound(HDC dc, RECT r, int rad, COLORREF col) {
+    HBRUSH br = CreateSolidBrush(col);
+    HPEN pen = CreatePen(PS_SOLID, 1,
+                         col == RGB(32, 36, 44) ? RGB(48, 54, 65) : col);
+    HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, rad, rad);
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(br); DeleteObject(pen);
+}
+static void drawText(HDC dc, const WCHAR *t, RECT r, COLORREF col,
+                     int size, int bold, UINT flags) {
+    HFONT f = makeFont(size, bold);
+    HGDIOBJ of = SelectObject(dc, f);
+    SetTextColor(dc, col);
+    DrawTextW(dc, t, -1, &r, flags | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(dc, of); DeleteObject(f);
+}
+
+static void drawRing(HDC dc, int cx, int cy, int r, int percent) {
+    HPEN bgPen = CreatePen(PS_SOLID | PS_ENDCAP_ROUND, S(5), RGB(70, 70, 70));
+    HGDIOBJ op = SelectObject(dc, bgPen);
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
+    SelectObject(dc, ob);
+    HPEN fgPen = CreatePen(PS_SOLID | PS_ENDCAP_ROUND, S(5), levelColor(percent));
+    SelectObject(dc, fgPen);
+    int sweep = percent * 36 / 10; // degrees
+    for (int deg = 0; deg <= sweep; deg += 3) {
+        double a = (-90.0 + deg) * 3.14159265 / 180.0;
+        int x = cx + (int)(r * cos(a)), y = cy + (int)(r * sin(a));
+        if (deg == 0) MoveToEx(dc, x, y, NULL);
+        else LineTo(dc, x, y);
+    }
+    SelectObject(dc, op);
+    DeleteObject(bgPen); DeleteObject(fgPen);
+    WCHAR txt[8];
+    _snwprintf(txt, 8, L"%d", percent);
+    RECT tr2 = {cx - r, cy - S(14), cx + r, cy + S(14)};
+    drawText(dc, txt, tr2, RGB(255, 255, 255), 17, 1, DT_CENTER | DT_VCENTER);
+}
+
+static int g_shapeHalf = 27;
+static void drawShapeBig(HDC dc, int cx, int cy, int type);
+static void drawShape(HDC dc, int cx, int cy, int type, COLORREF c) {
+    (void)c;
+    static HBITMAP imgs[5];
+    static int loaded = 0;
+    if (!loaded) {
+        loaded = 1;
+        for (int i = 1; i <= 4; i++)
+            imgs[i] = LoadBitmapW(g_inst, MAKEINTRESOURCEW(9 + i));
+    }
+    int half = g_shapeHalf == 27 ? S(27) : g_shapeHalf;
+    RECT tile = {cx - half, cy - half, cx + half, cy + half};
+    HBITMAP img = (type >= 1 && type <= 4) ? imgs[type] : NULL;
+    if (!img) {
+        fillRound(dc, tile, S(14), RGB(42, 47, 56));
+        return;
+    }
+    HRGN clip = CreateRoundRectRgn(tile.left, tile.top, tile.right + 1,
+                                   tile.bottom + 1, S(14), S(14));
+    SelectClipRgn(dc, clip);
+    HDC src = CreateCompatibleDC(dc);
+    HGDIOBJ ob = SelectObject(src, img);
+    SetStretchBltMode(dc, HALFTONE);
+    StretchBlt(dc, tile.left, tile.top, tile.right - tile.left,
+               tile.bottom - tile.top, src, 0, 0, 192, 192, SRCCOPY);
+    SelectObject(src, ob);
+    DeleteDC(src);
+    SelectClipRgn(dc, NULL);
+    DeleteObject(clip);
+}
+
+static void drawShapeBig(HDC dc, int cx, int cy, int type) {
+    int old = g_shapeHalf;
+    g_shapeHalf = S(60);
+    drawShape(dc, cx, cy, type, 0);
+    g_shapeHalf = old;
+}
+
+// ---------- auto-update via GitHub Releases ----------
+static WCHAR g_updateStatus[128] = L"";
+static WCHAR g_updateUrl[512] = L"";
+static DWORD WINAPI updateThread(LPVOID unused) {
+    (void)unused;
+    WCHAR url[256];
+    _snwprintf(url, 256,
+               L"https://api.github.com/repos/%s/releases/latest",
+               WATTLY_REPO);
+    HINTERNET net = InternetOpenW(L"WATTLY", INTERNET_OPEN_TYPE_PRECONFIG,
+                                  NULL, NULL, 0);
+    char *buf = NULL;
+    if (net) {
+        HINTERNET req = InternetOpenUrlW(
+            net, url, L"Accept: application/vnd.github+json\r\n", -1,
+            INTERNET_FLAG_RELOAD | INTERNET_FLAG_SECURE, 0);
+        if (req) {
+            buf = malloc(65536);
+            DWORD total = 0, got = 0;
+            while (total < 65000 &&
+                   InternetReadFile(req, buf + total, 4096, &got) && got)
+                total += got;
+            buf[total] = 0;
+            InternetCloseHandle(req);
+        }
+        InternetCloseHandle(net);
+    }
+    int newer = 0;
+    char tag[64] = "";
+    if (buf) {
+        char *u = strstr(buf, "\"browser_download_url\"");
+        if (u) {
+            u = strchr(u + 22, '"');
+            if (u) {
+                u++;
+                char tmp[512]; int i = 0;
+                while (u[i] && u[i] != '"' && i < 500) { tmp[i] = u[i]; i++; }
+                tmp[i] = 0;
+                MultiByteToWideChar(CP_UTF8, 0, tmp, -1, g_updateUrl, 512);
+            }
+        }
+    }
+    if (buf) {
+        char *t = strstr(buf, "\"tag_name\"");
+        if (t) {
+            t = strchr(t + 10, '"');
+            if (t) {
+                t++;
+                if (*t == 'v') t++;
+                int i = 0;
+                while (t[i] && t[i] != '"' && i < 60) { tag[i] = t[i]; i++; }
+                tag[i] = 0;
+                int a1=0,a2=0,a3=0,b1=0,b2=0,b3=0;
+                sscanf(tag, "%d.%d.%d", &a1, &a2, &a3);
+                char cur[32]; WideCharToMultiByte(CP_UTF8, 0, WATTLY_VERSION,
+                                                  -1, cur, 32, NULL, NULL);
+                sscanf(cur, "%d.%d.%d", &b1, &b2, &b3);
+                newer = (a1 > b1) || (a1 == b1 && a2 > b2) ||
+                        (a1 == b1 && a2 == b2 && a3 > b3);
+            }
+        }
+        free(buf);
+    }
+    if (newer)
+        _snwprintf(g_updateStatus, 128,
+                   tr(L"فيه تحديث جديد %hs - اضغط للتحميل",
+                      L"Update %hs available - tap to download"), tag);
+    else if (tag[0])
+        _snwprintf(g_updateStatus, 128,
+                   tr(L"أنت على أحدث نسخة %s", L"You are up to date %s"),
+                   WATTLY_VERSION);
+    else
+        copyW(g_updateStatus, 128,
+              tr(L"ما قدرنا نتحقق - تأكد من النت والمستودع",
+                 L"Could not check - verify network and repository"));
+    if (g_hwnd) PostMessageW(g_hwnd, WM_UPDATE_DONE, newer, 0);
+    return 0;
+}
+static DWORD WINAPI downloadThread(LPVOID unused) {
+    (void)unused;
+    WCHAR tmp[MAX_PATH], dest[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    _snwprintf(dest, MAX_PATH, L"%sWATTLY-new.exe", tmp);
+    int ok = 0;
+    HINTERNET net = InternetOpenW(L"WATTLY", INTERNET_OPEN_TYPE_PRECONFIG,
+                                  NULL, NULL, 0);
+    if (net) {
+        HINTERNET req = InternetOpenUrlW(net, g_updateUrl, NULL, -1,
+                                         INTERNET_FLAG_RELOAD, 0);
+        if (req) {
+            HANDLE f = CreateFileW(dest, GENERIC_WRITE, 0, NULL,
+                                   CREATE_ALWAYS, 0, NULL);
+            if (f != INVALID_HANDLE_VALUE) {
+                char chunk[16384]; DWORD got = 0;
+                ok = 1;
+                while (InternetReadFile(req, chunk, sizeof(chunk), &got) &&
+                       got) {
+                    DWORD wr = 0;
+                    if (!WriteFile(f, chunk, got, &wr, NULL)) { ok = 0; break; }
+                }
+                CloseHandle(f);
+            }
+            InternetCloseHandle(req);
+        }
+        InternetCloseHandle(net);
+    }
+    if (ok) {
+        copyW(g_updateStatus, 128,
+              tr(L"تحمّل التحديث - أعد تشغيل WATTLY",
+                 L"Update downloaded - restart WATTLY"));
+        ShellExecuteW(NULL, L"open", dest, NULL, NULL, SW_SHOWNORMAL);
+    } else
+        copyW(g_updateStatus, 128,
+              tr(L"فشل التحميل - جرّب مرة ثانية",
+                 L"Download failed - try again"));
+    if (g_hwnd) PostMessageW(g_hwnd, WM_UPDATE_DONE, 0, 0);
+    return 0;
+}
+static void placeOverlay(void);
+static void checkUpdate(void) {
+    copyW(g_updateStatus, 128,
+          tr(L"جارٍ التحقق...", L"Checking..."));
+    HANDLE th = CreateThread(NULL, 0, updateThread, NULL, 0, NULL);
+    if (th) CloseHandle(th);
+}
+static void showAbout(HWND hwnd) {
+    MessageBoxW(hwnd,
+        tr(L"WATTLY - إدارة أجهزة لاسلكية\n"
+           L"النسخة " WATTLY_VERSION L"\n\n"
+           L"بُني هذا البرنامج بالكامل بواسطة الذكاء الاصطناعي.\n\n"
+           L"إخلاء مسؤولية: يُقدَّم البرنامج كما هو دون أي ضمان من أي نوع. "
+           L"استخدامك له على مسؤوليتك الخاصة، ولا يتحمل المطوّر أي مسؤولية "
+           L"عن أي ضرر أو فقدان بيانات أو مشاكل في الأجهزة قد تنتج عن "
+           L"استخدامه، بما في ذلك كتابة إعدادات على ذاكرة الأجهزة.\n\n"
+           L"WATTLY غير تابع ولا معتمد من Razer أو Logitech أو Microsoft "
+           L"أو أي شركة أخرى، وجميع الأسماء التجارية ملك لأصحابها.\n\n"
+           L"الترخيص: MIT - بياناتك محلية، بدون حساب وبدون تتبع.",
+           L"WATTLY - Wireless device management\n"
+           L"Version " WATTLY_VERSION L"\n\n"
+           L"This program was built entirely with artificial intelligence.\n\n"
+           L"Disclaimer: provided as-is without warranty of any kind. "
+           L"Use at your own risk; the developer accepts no liability for "
+           L"any damage, data loss, or device issues arising from its use, "
+           L"including writing settings to device memory.\n\n"
+           L"WATTLY is not affiliated with or endorsed by Razer, Logitech, "
+           L"Microsoft, or any other company. All trademarks belong to "
+           L"their owners.\n\n"
+           L"License: MIT - local data, no account, no tracking."),
+        L"WATTLY", MB_OK | MB_ICONINFORMATION);
+}
+
+// ---------- settings UI ----------
+enum {
+    ZA_NONE, ZA_CARD, ZA_BACK, ZA_GENERAL, ZA_NAME_SAVE, ZA_SHAPE, ZA_COLOR,
+    ZA_DEV_THRESH_MINUS, ZA_DEV_THRESH_PLUS, ZA_DEV_ALERTS, ZA_PIN, ZA_HIDE,
+    ZA_AUTOSTART, ZA_NOTIFY, ZA_THRESH_MINUS, ZA_THRESH_PLUS, ZA_FULL,
+    ZA_QUIET, ZA_LANG, ZA_REFRESH_RATE, ZA_DIAG, ZA_HISTORY, ZA_HIST_DEV,
+    ZA_DISCONNECT, ZA_EXPORT_CSV, ZA_EXPORT_JSON, ZA_LOGS, ZA_MOUSE,
+    ZA_DPI_MINUS, ZA_DPI_PLUS, ZA_DPI_PRESET, ZA_POLLING, ZA_IDLE,
+    ZA_LOWTHR_MINUS, ZA_LOWTHR_PLUS, ZA_NAV, ZA_DEVTAB, ZA_STAGE,
+    ZA_STAGE_MINUS, ZA_STAGE_PLUS, ZA_BACKUP, ZA_RESTORE, ZA_UPDATE,
+    ZA_ABOUT, ZA_MODE, ZA_THEME, ZA_OVERLAY, ZA_OVERLAY_POS,
+    ZA_MODE_SET, ZA_OVERLAY_SHAPE, ZA_WIZ_OPT, ZA_WIZ_NEXT,
+    ZA_WIZ_BACK, ZA_WIZARD
+};
+typedef struct { RECT r; int action; int idx; } Zone;
+static Zone g_zones[64];
+static int g_zoneOffX = 0;
+static int g_zoneCount = 0;
+static void addZone(RECT r, int action, int idx) {
+    if (g_zoneCount < 64) {
+        r.left += g_zoneOffX; r.right += g_zoneOffX;
+        g_zones[g_zoneCount].r = r;
+        g_zones[g_zoneCount].action = action;
+        g_zones[g_zoneCount].idx = idx;
+        g_zoneCount++;
+    }
+}
+static COLORREF palette(int i) {
+    static const COLORREF cols[6] = {
+        RGB(197, 220, 155), RGB(52, 199, 89), RGB(255, 170, 0),
+        RGB(255, 59, 48), RGB(191, 90, 242), RGB(240, 240, 240)};
+    if (((i % 6) + 6) % 6 == 0) return accentColor();
+    return cols[((i % 6) + 6) % 6];
+}
+static const WCHAR *colorName(int i) {
+    static const WCHAR *ar[6] = {L"ليموني", L"أخضر", L"برتقالي",
+                                 L"أحمر", L"بنفسجي", L"أبيض"};
+    static const WCHAR *en[6] = {L"Lime", L"Green", L"Orange",
+                                 L"Red", L"Purple", L"White"};
+    return g_langAr ? ar[((i % 6) + 6) % 6] : en[((i % 6) + 6) % 6];
+}
+static const WCHAR *shapeName(int t) {
+    switch (t) {
+    case 1: return tr(L"ماوس", L"Mouse");
+    case 2: return tr(L"كيبورد", L"Keyboard");
+    case 3: return tr(L"سماعة", L"Headset");
+    case 4: return tr(L"يد تحكم", L"Controller");
+    default: return tr(L"بدون شكل", L"No shape");
+    }
+}
+static void drawRow(HDC mem, RECT rc, int pad, int y, const WCHAR *label,
+                    const WCHAR *value, int action, int idx) {
+    RECT card = {pad, y, rc.right - pad, y + S(48)};
+    fillRound(mem, card, S(10), RGB(32, 36, 44));
+    UINT la = g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT;
+    UINT va = g_langAr ? DT_LEFT : DT_RIGHT;
+    RECT lr = {pad + S(16), y, rc.right - pad - S(16), y + S(48)};
+    RECT vr = {pad + S(16), y, rc.right - pad - S(16), y + S(48)};
+    drawText(mem, label, lr, RGB(240, 240, 240), 13, 0, la | DT_VCENTER);
+    if (value)
+        drawText(mem, value, vr, accentColor(), 13, 1, va | DT_VCENTER);
+    if (action != ZA_NONE) addZone(card, action, idx);
+}
+static void drawStepRow(HDC mem, RECT rc, int pad, int y, const WCHAR *label,
+                        const WCHAR *value, int minusA, int plusA) {
+    RECT card = {pad, y, rc.right - pad, y + S(48)};
+    fillRound(mem, card, S(10), RGB(32, 36, 44));
+    UINT la = g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT;
+    RECT lr = {pad + S(16), y, rc.right - pad - S(16), y + S(48)};
+    drawText(mem, label, lr, RGB(240, 240, 240), 13, 0, la | DT_VCENTER);
+    int bw = S(38);
+    RECT minus, plus, vr;
+    if (g_langAr) {
+        minus = (RECT){pad + S(10), y + S(6), pad + S(10) + bw, y + S(42)};
+        vr = (RECT){minus.right, y, minus.right + S(86), y + S(48)};
+        plus = (RECT){vr.right, y + S(6), vr.right + bw, y + S(42)};
+    } else {
+        plus = (RECT){rc.right - pad - S(10) - bw, y + S(6),
+                      rc.right - pad - S(10), y + S(42)};
+        vr = (RECT){plus.left - S(86), y, plus.left, y + S(48)};
+        minus = (RECT){vr.left - bw, y + S(6), vr.left, y + S(42)};
+    }
+    fillRound(mem, minus, S(8), RGB(58, 58, 58));
+    fillRound(mem, plus, S(8), RGB(58, 58, 58));
+    drawText(mem, L"-", minus, RGB(255, 255, 255), 16, 1,
+             DT_CENTER | DT_VCENTER);
+    drawText(mem, L"+", plus, RGB(255, 255, 255), 16, 1,
+             DT_CENTER | DT_VCENTER);
+    drawText(mem, value, vr, accentColor(), 13, 1,
+             DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
+    addZone(minus, minusA, 0);
+    addZone(plus, plusA, 0);
+}
+static const WCHAR *onOff(int on) {
+    return on ? tr(L"مفعّل", L"On") : tr(L"مطفأ", L"Off");
+}
+static void paintSettings(HDC mem, RECT rc, int pad) {
+    // header: back + title
+    RECT back = g_langAr ? (RECT){rc.right - pad - S(86), S(14),
+                                  rc.right - pad, S(50)}
+                         : (RECT){pad, S(14), pad + S(86), S(50)};
+    fillRound(mem, back, S(8), RGB(52, 52, 52));
+    drawText(mem, tr(L"رجوع", L"Back"), back, RGB(240, 240, 240), 13, 1,
+             DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
+    addZone(back, ZA_BACK, 0);
+    RECT title = {pad, S(14), rc.right - pad, S(50)};
+    const WCHAR *t = tr(L"الإعدادات", L"Settings");
+    if (g_view == 2 && g_sel >= 0 && g_sel < g_count)
+        t = g_dev[g_sel].displayName;
+    drawText(mem, t, title, RGB(255, 255, 255), 17, 1,
+             (g_langAr ? (DT_LEFT | DT_RTLREADING) : DT_RIGHT) | DT_VCENTER);
+    int y = S(66);
+    WCHAR val[96];
+    if (g_view == 2 && g_sel >= 0 && g_sel < g_count) {
+        Device *d = &g_dev[g_sel];
+        // hero: big product image, name, connection, battery ring
+        RECT hero = {pad, y, rc.right - pad, y + S(132)};
+        fillRound(mem, hero, S(16), RGB(32, 36, 44));
+        drawShapeBig(mem, g_langAr ? hero.right - S(76) : hero.left + S(76),
+                     y + S(66), effType(d));
+        drawRing(mem, g_langAr ? hero.left + S(64) : hero.right - S(64),
+                 y + S(66), S(44),
+                 (int)(g_dispPct[g_sel] + 0.5f));
+        UINT halign = g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT;
+        RECT hnr = g_langAr
+            ? (RECT){hero.left + S(130), y + S(24), hero.right - S(150),
+                     y + S(62)}
+            : (RECT){hero.left + S(150), y + S(24), hero.right - S(130),
+                     y + S(62)};
+        drawText(mem, d->displayName, hnr, RGB(234, 232, 224), 20, 1,
+                 halign | DT_VCENTER);
+        RECT hmr = hnr; hmr.top = y + S(64); hmr.bottom = y + S(96);
+        WCHAR hmeta[192];
+        _snwprintf(hmeta, 192, L"%s - %s", connectionText(d),
+                   d->connected == 0 ? tr(L"غير متصل", L"Disconnected")
+                   : d->charging == 1 ? tr(L"يشحن", L"Charging")
+                                      : tr(L"متصل", L"Connected"));
+        drawText(mem, hmeta, hmr, RGB(146, 153, 165), 13, 0,
+                 halign | DT_VCENTER);
+        y += S(148);
+        // tabs: Control / Settings / Technical (official apps pattern)
+        static const WCHAR *tabsAr[3] = {L"التحكم", L"الإعدادات", L"تقني"};
+        static const WCHAR *tabsEn[3] = {L"Control", L"Settings",
+                                         L"Technical"};
+        int tabW = (rc.right - pad * 2 - 2 * S(10)) / 3;
+        for (int i = 0; i < 3; i++) {
+            int x = g_langAr
+                ? rc.right - pad - tabW - i * (tabW + S(10))
+                : pad + i * (tabW + S(10));
+            RECT tab = {x, y, x + tabW, y + S(44)};
+            int active = g_devTab == i;
+            fillRound(mem, tab, S(10),
+                      active ? accentColor() : RGB(32, 36, 44));
+            drawText(mem, g_langAr ? tabsAr[i] : tabsEn[i], tab,
+                     active ? RGB(0, 0, 0) : RGB(220, 220, 220), 14, active,
+                     DT_CENTER | DT_VCENTER |
+                         (g_langAr ? DT_RTLREADING : 0));
+            addZone(tab, ZA_DEVTAB, i);
+        }
+        y += S(60);
+        if (g_devTab == 0 && d->pid[0]) {
+            RECT ctl = {pad, y, rc.right - pad, y + S(60)};
+            fillRound(mem, ctl, S(12), accentColor());
+            drawText(mem,
+                     tr(L"تحكم الماوس: السرعة DPI ومعدل الاستجابة والطاقة",
+                        L"Mouse control: DPI speed, polling, power"),
+                     ctl, RGB(0, 0, 0), 15, 1,
+                     DT_CENTER | DT_VCENTER |
+                         (g_langAr ? DT_RTLREADING : 0));
+            addZone(ctl, ZA_MOUSE, 0);
+            y += S(74);
+            WCHAR sum[192];
+            if (d->dpi > 0)
+                _snwprintf(sum, 192,
+                           tr(L"DPI الحالي %d - الاستجابة %dHz",
+                              L"Current DPI %d - polling %dHz"),
+                           d->dpi, d->polling);
+            else
+                copyW(sum, 192,
+                      tr(L"افتح التحكم لقراءة قيم الماوس الحالية",
+                         L"Open control to read current mouse values"));
+            drawRow(mem, rc, pad, y, tr(L"الأداء", L"Performance"), sum,
+                    ZA_MOUSE, 0);
+            y += S(56);
+            drawRow(mem, rc, pad, y, tr(L"حالة الدعم", L"Capability"),
+                    capabilityText(d), ZA_NONE, 0);
+            y += S(56);
+        } else if (g_devTab == 0) {
+            drawRow(mem, rc, pad, y,
+                    tr(L"هذا الجهاز يعرض البطارية فقط",
+                       L"This device reports battery only"),
+                    NULL, ZA_NONE, 0);
+            y += S(56);
+        }
+        if (g_devTab == 1) {
+        // name row: edit control sits on top, save button beside it
+        RECT card = {pad, y, rc.right - pad, y + S(48)};
+        fillRound(mem, card, S(10), RGB(32, 36, 44));
+        RECT save = g_langAr ? (RECT){pad + S(10), y + S(6), pad + S(86),
+                                      y + S(42)}
+                             : (RECT){rc.right - pad - S(86), y + S(6),
+                                      rc.right - pad - S(10), y + S(42)};
+        fillRound(mem, save, S(8), accentColor());
+        drawText(mem, tr(L"حفظ الاسم", L"Save name"), save, RGB(0, 0, 0), 12,
+                 1, DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
+        addZone(save, ZA_NAME_SAVE, 0);
+        y += S(56);
+        _snwprintf(val, 96, L"%s%s", shapeName(effType(d)),
+                   d->shapeOverride < 0 ? tr(L" (تلقائي)", L" (auto)") : L"");
+        drawRow(mem, rc, pad, y, tr(L"شكل الجهاز", L"Device shape"), val,
+                ZA_SHAPE, 0);
+        // shape preview in its color
+        if (effType(d) != 0)
+            drawShape(mem, g_langAr ? pad + S(118) : rc.right - pad - S(118),
+                      y + S(24), effType(d), palette(d->colorIdx));
+        y += S(56);
+        drawRow(mem, rc, pad, y, tr(L"لون الشكل", L"Shape color"),
+                colorName(d->colorIdx), ZA_COLOR, 0);
+        RECT sw = g_langAr ? (RECT){pad + S(96), y + S(15), pad + S(120),
+                                    y + S(33)}
+                           : (RECT){rc.right - pad - S(120), y + S(15),
+                                    rc.right - pad - S(96), y + S(33)};
+        fillRound(mem, sw, S(5), palette(d->colorIdx));
+        y += S(56);
+        if (d->threshold < 0)
+            _snwprintf(val, 96, tr(L"عام (%d%%)", L"Global (%d%%)"),
+                       g_threshold);
+        else
+            _snwprintf(val, 96, L"%d%%", d->threshold);
+        drawStepRow(mem, rc, pad, y,
+                    tr(L"حد تنبيه هذا الجهاز", L"This device alert level"),
+                    val, ZA_DEV_THRESH_MINUS, ZA_DEV_THRESH_PLUS);
+        y += S(56);
+        drawRow(mem, rc, pad, y, tr(L"تنبيهات هذا الجهاز", L"Device alerts"),
+                onOff(!d->alertOff), ZA_DEV_ALERTS, 0);
+        y += S(56);
+        drawRow(mem, rc, pad, y,
+                tr(L"تثبيت نسبته في الشريط", L"Pin its level in tray"),
+                onOff(d->pinned), ZA_PIN, 0);
+        y += S(56);
+        drawRow(mem, rc, pad, y, tr(L"إخفاء الجهاز", L"Hide device"),
+                onOff(d->hidden), ZA_HIDE, 0);
+        y += S(56);
+        }
+        if (g_devTab == 2) {
+            WCHAR idv[96];
+            _snwprintf(idv, 96, L"%s", connectionText(d));
+            drawRow(mem, rc, pad, y, tr(L"الاتصال", L"Connection"), idv,
+                    ZA_NONE, 0);
+            y += S(56);
+            drawRow(mem, rc, pad, y, tr(L"مصدر القراءة", L"Read source"),
+                    sourceText(d->source), ZA_NONE, 0);
+            y += S(56);
+        }
+        if (g_devTab == 2 && d->pid[0]) {
+            WCHAR idv[64];
+            _snwprintf(idv, 64, L"VID 1532 - PID %s", d->pid);
+            drawRow(mem, rc, pad, y, tr(L"معرّف USB", L"USB ID"), idv,
+                    ZA_NONE, 0);
+            y += S(56);
+            drawRow(mem, rc, pad, y, tr(L"حالة الدعم", L"Capability"),
+                    capabilityText(d), ZA_NONE, 0);
+            y += S(56);
+        }
+        y += S(8);
+        RECT hint = {pad, y, rc.right - pad, y + S(40)};
+        drawText(mem,
+                 tr(L"اضغط أي سطر لتغييره، وكل شيء ينحفظ تلقائيًا.",
+                    L"Tap a row to change it; everything saves automatically."),
+                 hint, RGB(146, 153, 165), 11, 0,
+                 (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) |
+                     DT_WORDBREAK);
+    } else {
+        drawRow(mem, rc, pad, y, tr(L"التشغيل مع ويندوز", L"Start with Windows"),
+                onOff(autostartEnabled()), ZA_AUTOSTART, 0);
+        y += S(56);
+        drawRow(mem, rc, pad, y, tr(L"التنبيهات", L"Alerts"),
+                onOff(g_notifyEnabled), ZA_NOTIFY, 0);
+        y += S(56);
+        _snwprintf(val, 96, L"%d%%", g_threshold);
+        drawStepRow(mem, rc, pad, y,
+                    tr(L"حد التنبيه العام", L"Global alert level"), val,
+                    ZA_THRESH_MINUS, ZA_THRESH_PLUS);
+        y += S(56);
+        drawRow(mem, rc, pad, y,
+                tr(L"تنبيه اكتمال الشحن", L"Fully-charged alert"),
+                onOff(g_fullNotify), ZA_FULL, 0);
+        y += S(56);
+        drawRow(mem, rc, pad, y,
+                tr(L"تنبيه انقطاع الاتصال", L"Disconnect alert"),
+                onOff(g_disconnectNotify), ZA_DISCONNECT, 0);
+        y += S(56);
+        drawRow(mem, rc, pad, y,
+                tr(L"الهدوء أثناء اللعب بملء الشاشة", L"Quiet in fullscreen"),
+                onOff(g_quietFs), ZA_QUIET, 0);
+        y += S(56);
+        drawRow(mem, rc, pad, y, tr(L"اللغة", L"Language"),
+                g_langSetting == 0 ? tr(L"تلقائي", L"Auto")
+                : g_langSetting == 1 ? L"العربية" : L"English",
+                ZA_LANG, 0);
+        y += S(56);
+        _snwprintf(val, 96, L"%s",
+                   g_refreshSec == 30 ? tr(L"30 ثانية", L"30 sec")
+                   : g_refreshSec == 60 ? tr(L"دقيقة", L"1 min")
+                   : g_refreshSec == 120 ? tr(L"دقيقتين", L"2 min")
+                                         : tr(L"5 دقائق", L"5 min"));
+        drawRow(mem, rc, pad, y, tr(L"سرعة الفحص", L"Check interval"), val,
+                ZA_REFRESH_RATE, 0);
+        y += S(56);
+        drawRow(mem, rc, pad, y,
+                tr(L"تصدير السجل CSV", L"Export history CSV"),
+                tr(L"تصدير", L"Export"), ZA_EXPORT_CSV, 0);
+        y += S(56);
+        drawRow(mem, rc, pad, y,
+                tr(L"تصدير السجل JSON", L"Export history JSON"),
+                tr(L"تصدير", L"Export"), ZA_EXPORT_JSON, 0);
+        y += S(56);
+        drawRow(mem, rc, pad, y, tr(L"سجل الأحداث", L"Event logs"),
+                tr(L"فتح", L"Open"), ZA_LOGS, 0);
+        y += S(56);
+        drawRow(mem, rc, pad, y,
+                tr(L"حفظ تقرير تشخيص", L"Save diagnostic report"),
+                tr(L"حفظ", L"Save"), ZA_DIAG, 0);
+        y += S(56);
+        drawRow(mem, rc, pad, y, tr(L"وضع الاستخدام", L"Mode"),
+                g_mode == 0 ? tr(L"بسيط", L"Simple")
+                : g_mode == 1 ? tr(L"متوسط", L"Medium")
+                              : tr(L"معقد", L"Advanced"),
+                ZA_MODE, 0);
+        y += S(56);
+        drawRow(mem, rc, pad, y, tr(L"لون الواجهة", L"Accent color"),
+                g_theme == 0 ? tr(L"ليموني", L"Lime")
+                : g_theme == 1 ? tr(L"أزرق", L"Blue")
+                : g_theme == 2 ? tr(L"بنفسجي", L"Violet")
+                               : tr(L"كهرماني", L"Amber"),
+                ZA_THEME, 0);
+        y += S(56);
+        drawRow(mem, rc, pad, y,
+                tr(L"نسبة البطارية على الشاشة", L"On-screen battery"),
+                onOff(g_overlayOn), ZA_OVERLAY, 0);
+        y += S(56);
+        drawRow(mem, rc, pad, y,
+                tr(L"مكان النسبة على الشاشة", L"On-screen position"),
+                g_overlayPos == 0 ? tr(L"فوق يسار", L"Top left")
+                : g_overlayPos == 1 ? tr(L"فوق يمين", L"Top right")
+                : g_overlayPos == 2 ? tr(L"تحت يسار", L"Bottom left")
+                                    : tr(L"تحت يمين", L"Bottom right"),
+                ZA_OVERLAY_POS, 0);
+        y += S(56);
+        drawRow(mem, rc, pad, y,
+                tr(L"شكل النسبة على الشاشة", L"On-screen shape"),
+                g_overlayShape == 0 ? tr(L"حلقة", L"Ring")
+                : g_overlayShape == 1 ? tr(L"حبة", L"Pill")
+                : g_overlayShape == 2 ? tr(L"شريط", L"Bar")
+                                      : tr(L"رقم فقط", L"Number only"),
+                ZA_OVERLAY_SHAPE, 0);
+        y += S(56);
+        drawRow(mem, rc, pad, y,
+                tr(L"التحديث التلقائي (GitHub)", L"Auto-update (GitHub)"),
+                g_updateStatus[0] ? g_updateStatus
+                                  : tr(L"تحقق الآن", L"Check now"),
+                ZA_UPDATE, 0);
+        y += S(56);
+        drawRow(mem, rc, pad, y,
+                tr(L"إعادة تخصيص التجربة", L"Redo personalization"),
+                tr(L"ابدأ", L"Start"), ZA_WIZARD, 0);
+        y += S(56);
+        drawRow(mem, rc, pad, y,
+                tr(L"عن WATTLY وإخلاء المسؤولية", L"About and disclaimer"),
+                WATTLY_VERSION, ZA_ABOUT, 0);
+        y += S(64);
+        int anyHidden = 0;
+        for (int i = 0; i < g_count; i++) if (g_dev[i].hidden) anyHidden = 1;
+        if (anyHidden) {
+            RECT h = {pad, y, rc.right - pad, y + S(26)};
+            drawText(mem, tr(L"أجهزة مخفية (اضغط لإعداداتها)",
+                             L"Hidden devices (tap for settings)"),
+                     h, RGB(146, 153, 165), 12, 1,
+                     (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) |
+                         DT_VCENTER);
+            y += S(30);
+            for (int i = 0; i < g_count; i++) {
+                if (!g_dev[i].hidden) continue;
+                drawRow(mem, rc, pad, y, g_dev[i].displayName,
+                        tr(L"مخفي", L"Hidden"), ZA_CARD, i);
+                y += S(56);
+            }
+        }
+    }
+}
+static void setView(int view, int sel) {
+    if (view != g_view) { g_slide = 1.0f; g_slideVel = 0; }
+    g_view = view;
+    startAnim();
+    g_sel = sel;
+    if (g_editName) { DestroyWindow(g_editName); g_editName = NULL; }
+    resizeWindow();
+    if (view == 2 && g_devTab == 1 && sel >= 0 && sel < g_count && g_hwnd) {
+        RECT rc; GetClientRect(g_hwnd, &rc);
+        int pad = S(28), y = S(66) + S(148) + S(60);
+        int contentLeft = g_langAr ? 0 : S(216);
+        int contentW = rc.right - S(216);
+        int x = contentLeft + (g_langAr ? pad + S(96) : pad + S(16));
+        int w = contentW - pad * 2 - S(112);
+        g_editName = CreateWindowExW(
+            0, L"EDIT", g_dev[sel].displayName,
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL |
+                (g_langAr ? ES_RIGHT : ES_LEFT),
+            x, y + S(9), w, S(30), g_hwnd, NULL, g_inst, NULL);
+        HFONT f = makeFont(13, 0);
+        SendMessageW(g_editName, WM_SETFONT, (WPARAM)f, TRUE);
+    }
+    InvalidateRect(g_hwnd, NULL, FALSE);
+}
+
+static int g_histSel = 0;
+static void paintHeader(HDC mem, RECT rc, int pad, const WCHAR *title) {
+    RECT back = g_langAr ? (RECT){rc.right - pad - S(86), S(14),
+                                  rc.right - pad, S(50)}
+                         : (RECT){pad, S(14), pad + S(86), S(50)};
+    fillRound(mem, back, S(8), RGB(52, 52, 52));
+    drawText(mem, tr(L"رجوع", L"Back"), back, RGB(240, 240, 240), 13, 1,
+             DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
+    addZone(back, ZA_BACK, 0);
+    RECT t = {pad, S(14), rc.right - pad, S(50)};
+    drawText(mem, title, t, RGB(255, 255, 255), 17, 1,
+             (g_langAr ? (DT_LEFT | DT_RTLREADING) : DT_RIGHT) | DT_VCENTER);
+}
+static void paintHistory(HDC mem, RECT rc, int pad) {
+    paintHeader(mem, rc, pad, tr(L"سجل البطارية", L"Battery history"));
+    int vis[MAX_DEVICES], nv = 0;
+    for (int i = 0; i < g_count; i++)
+        if (!g_dev[i].hidden) vis[nv++] = i;
+    int y = S(66);
+    if (nv == 0) {
+        drawRow(mem, rc, pad, y, tr(L"لا أجهزة ظاهرة", L"No visible devices"),
+                NULL, ZA_NONE, 0);
+        return;
+    }
+    if (g_histSel >= nv) g_histSel = 0;
+    Device *d = &g_dev[vis[g_histSel]];
+    drawRow(mem, rc, pad, y, d->displayName,
+            tr(L"اضغط للتبديل", L"Tap to switch"), ZA_HIST_DEV, 0);
+    y += S(64);
+    // load last 24h points for this device
+    static long long ptsT[1024];
+    static int ptsP[1024];
+    int np = 0;
+    WCHAR path[MAX_PATH]; historyPath(path, MAX_PATH);
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                           OPEN_EXISTING, 0, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD size = GetFileSize(f, NULL);
+        if (size > 0 && size <= 16 * 1024 * 1024) {
+            char *buf = (char *)malloc(size + 1);
+            DWORD rd = 0;
+            ReadFile(f, buf, size, &rd, NULL);
+            buf[rd] = 0;
+            char want[256] = "";
+            WideCharToMultiByte(CP_UTF8, 0, d->name, -1, want, sizeof(want),
+                                NULL, NULL);
+            long long since = (long long)time(NULL) - 24 * 3600;
+            char *save = NULL;
+            for (char *line = strtok_s(buf, "\r\n", &save); line;
+                 line = strtok_s(NULL, "\r\n", &save)) {
+                long long ts; char name[256]; int pct, chg, conn;
+                if (sscanf(line, "%lld,%255[^,],%d,%d,%d", &ts, name, &pct,
+                           &chg, &conn) != 5)
+                    continue;
+                if (ts < since || strcmp(name, want) != 0) continue;
+                if (np == 1024) {
+                    memmove(ptsT, ptsT + 1, sizeof(ptsT[0]) * 1023);
+                    memmove(ptsP, ptsP + 1, sizeof(ptsP[0]) * 1023);
+                    np = 1023;
+                }
+                ptsT[np] = ts; ptsP[np] = pct; np++;
+            }
+            free(buf);
+        }
+        CloseHandle(f);
+    }
+    RECT chart = {pad, y, rc.right - pad, y + S(220)};
+    fillRound(mem, chart, S(12), RGB(32, 36, 44));
+    int gx0 = chart.left + S(34), gx1 = chart.right - S(16);
+    int gy0 = chart.top + S(16), gy1 = chart.bottom - S(30);
+    HPEN grid = CreatePen(PS_SOLID, 1, RGB(70, 70, 70));
+    HGDIOBJ op = SelectObject(mem, grid);
+    const int levels[3] = {100, 50, 0};
+    for (int i = 0; i < 3; i++) {
+        int gy = gy1 - (gy1 - gy0) * levels[i] / 100;
+        MoveToEx(mem, gx0, gy, NULL); LineTo(mem, gx1, gy);
+        WCHAR lab[8]; _snwprintf(lab, 8, L"%d", levels[i]);
+        RECT lr = {chart.left + S(4), gy - S(9), gx0 - S(4), gy + S(9)};
+        drawText(mem, lab, lr, RGB(150, 150, 150), 10, 0,
+                 DT_RIGHT | DT_VCENTER);
+    }
+    SelectObject(mem, op); DeleteObject(grid);
+    RECT xl = {gx0, gy1 + S(4), gx1, chart.bottom - S(4)};
+    drawText(mem, tr(L"قبل 24 ساعة", L"24h ago"), xl, RGB(150, 150, 150),
+             10, 0, (g_langAr ? DT_RIGHT : DT_LEFT) | DT_VCENTER);
+    drawText(mem, tr(L"الآن", L"Now"), xl, RGB(150, 150, 150), 10, 0,
+             (g_langAr ? DT_LEFT : DT_RIGHT) | DT_VCENTER);
+    if (np >= 2) {
+        long long t0 = (long long)time(NULL) - 24 * 3600;
+        HPEN linePen = CreatePen(PS_SOLID, S(2), accentColor());
+        op = SelectObject(mem, linePen);
+        for (int i = 0; i < np; i++) {
+            int x = gx0 + (int)((ptsT[i] - t0) * (gx1 - gx0) / (24 * 3600));
+            if (x < gx0) x = gx0;
+            if (x > gx1) x = gx1;
+            int yy = gy1 - (gy1 - gy0) * ptsP[i] / 100;
+            if (i == 0) MoveToEx(mem, x, yy, NULL);
+            else LineTo(mem, x, yy);
+        }
+        SelectObject(mem, op); DeleteObject(linePen);
+    } else {
+        RECT er = {gx0, gy0, gx1, gy1};
+        drawText(mem,
+                 tr(L"السجل يتبنى مع الوقت، ارجع بعد شوي",
+                    L"History builds over time, check back soon"),
+                 er, RGB(146, 153, 165), 12, 0,
+                 DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
+    }
+    y += S(236);
+    int mn = 100, mx = 0;
+    for (int i = 0; i < np; i++) {
+        if (ptsP[i] < mn) mn = ptsP[i];
+        if (ptsP[i] > mx) mx = ptsP[i];
+    }
+    WCHAR stats[160];
+    if (np > 0)
+        _snwprintf(stats, 160,
+                   tr(L"الآن %d%% - الأدنى %d%% - الأعلى %d%% - %d عينة",
+                      L"Now %d%% - Low %d%% - High %d%% - %d samples"),
+                   d->percent, mn, mx, np);
+    else
+        _snwprintf(stats, 160, tr(L"الآن %d%%", L"Now %d%%"), d->percent);
+    drawRow(mem, rc, pad, y, tr(L"آخر 24 ساعة", L"Last 24 hours"), stats,
+            ZA_NONE, 0);
+}
+static void paintLogs(HDC mem, RECT rc, int pad) {
+    paintHeader(mem, rc, pad, tr(L"السجل", L"Logs"));
+    int y = S(66);
+    if (g_logCount == 0) {
+        drawRow(mem, rc, pad, y, tr(L"لا أحداث بعد", L"No events yet"),
+                NULL, ZA_NONE, 0);
+        return;
+    }
+    int start = g_logCount > 12 ? g_logCount - 12 : 0;
+    for (int i = g_logCount - 1; i >= start; i--) {
+        drawRow(mem, rc, pad, y, g_log[i], NULL, ZA_NONE, 0);
+        y += S(56);
+    }
+}
+
+static void drawChip(HDC mem, RECT r, const WCHAR *label, int active,
+                     int action, int idx) {
+    fillRound(mem, r, S(9), active ? accentColor() : RGB(52, 53, 56));
+    drawText(mem, label, r, active ? RGB(0, 0, 0) : RGB(230, 230, 230), 13,
+             active, DT_CENTER | DT_VCENTER);
+    addZone(r, action, idx);
+}
+static void paintMouse(HDC mem, RECT rc, int pad) {
+    Device *d = (g_sel >= 0 && g_sel < g_count) ? &g_dev[g_sel] : NULL;
+    paintHeader(mem, rc, pad,
+                d ? d->displayName : tr(L"تحكم الماوس", L"Mouse control"));
+    if (!d) {
+        drawRow(mem, rc, pad, S(78),
+                tr(L"وصّل ماوس Razer مدعوم عشان يظهر هنا",
+                   L"Connect a supported Razer mouse"),
+                NULL, ZA_NONE, 0);
+        return;
+    }
+    int y = S(72);
+    // DPI hero card with slider
+    RECT card = {pad, y, rc.right - pad, y + S(252)};
+    fillRound(mem, card, S(16), RGB(32, 36, 44));
+    RECT lab = {card.left + S(24), y + S(18), card.right - S(24),
+                y + S(48)};
+    drawText(mem, L"DPI", lab, RGB(146, 153, 165), 14, 1,
+             (g_langAr ? DT_RIGHT : DT_LEFT) | DT_VCENTER);
+    WCHAR big[32];
+    if (d->dpi > 0) _snwprintf(big, 32, L"%d", d->dpi);
+    else copyW(big, 32, L"-");
+    RECT bigR = {card.left + S(24), y + S(44), card.right - S(24),
+                 y + S(104)};
+    drawText(mem, big, bigR, RGB(255, 255, 255), 40, 1,
+             (g_langAr ? DT_RIGHT : DT_LEFT) | DT_VCENTER);
+    // slider 100..6400
+    RECT track = {card.left + S(28), y + S(128), card.right - S(28),
+                  y + S(140)};
+    fillRound(mem, track, S(6), RGB(58, 58, 58));
+    int dpi = d->dpi > 0 ? d->dpi : 800;
+    if (dpi > 6400) dpi = 6400;
+    int knobX = track.left + (track.right - track.left) * (dpi - 100) / 6300;
+    RECT filled = track;
+    if (g_langAr) filled.left = track.right - (knobX - track.left);
+    else filled.right = knobX;
+    fillRound(mem, filled, S(6), accentColor());
+    int kx = g_langAr ? track.right - (knobX - track.left) : knobX;
+    HBRUSH kb = CreateSolidBrush(RGB(255, 255, 255));
+    HGDIOBJ ob2 = SelectObject(mem, kb);
+    Ellipse(mem, kx - S(13), y + S(121), kx + S(13), y + S(147));
+    SelectObject(mem, ob2); DeleteObject(kb);
+    g_dpiSlider = track;
+    g_dpiSlider.left += g_zoneOffX; g_dpiSlider.right += g_zoneOffX;
+    g_dpiSlider.top -= S(10); g_dpiSlider.bottom += S(10);
+    // editable DPI stages (official-apps pattern)
+    RECT slab = {card.left + S(24), y + S(188), card.right - S(24),
+                 y + S(210)};
+    drawText(mem, tr(L"مراحل DPI - اضغط مرحلة لتطبيقها",
+                     L"DPI stages - tap a stage to apply"),
+             slab, RGB(146, 153, 165), 12, 0,
+             (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_VCENTER);
+    int chipW = (card.right - card.left - S(48) - 4 * S(10)) / 5;
+    for (int i = 0; i < 5; i++) {
+        int x = g_langAr
+            ? card.right - S(24) - chipW - i * (chipW + S(10))
+            : card.left + S(24) + i * (chipW + S(10));
+        RECT chip = {x, y + S(212), x + chipW, y + S(242)};
+        WCHAR t[16]; _snwprintf(t, 16, L"%d", d->stages[i]);
+        drawChip(mem, chip, t, d->dpi == d->stages[i], ZA_STAGE, i);
+    }
+    y += S(268);
+    // edit selected stage value (saved locally, applied on tap)
+    WCHAR sv[64];
+    _snwprintf(sv, 64, L"%d: %d",
+               g_stageSel + 1, d->stages[g_stageSel]);
+    drawStepRow(mem, rc, pad, y,
+                tr(L"تعديل قيمة المرحلة المختارة", L"Edit selected stage"),
+                sv, ZA_STAGE_MINUS, ZA_STAGE_PLUS);
+    y += S(64);
+    // polling segmented
+    RECT card2 = {pad, y, rc.right - pad, y + S(104)};
+    fillRound(mem, card2, S(16), RGB(32, 36, 44));
+    RECT lab2 = {card2.left + S(24), y + S(14), card2.right - S(24),
+                 y + S(42)};
+    drawText(mem, tr(L"معدل الاستجابة", L"Polling rate"), lab2,
+             RGB(146, 153, 165), 14, 1,
+             (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_VCENTER);
+    static const int rates[3] = {125, 500, 1000};
+    int segW = (card2.right - card2.left - S(48) - 2 * S(10)) / 3;
+    for (int i = 0; i < 3; i++) {
+        int x = g_langAr
+            ? card2.right - S(24) - segW - i * (segW + S(10))
+            : card2.left + S(24) + i * (segW + S(10));
+        RECT seg = {x, y + S(50), x + segW, y + S(88)};
+        WCHAR t[24]; _snwprintf(t, 24, L"%d Hz", rates[i]);
+        drawChip(mem, seg, t, d->polling == rates[i], ZA_POLLING, rates[i]);
+    }
+    y += S(124);
+    // idle + low power side by side
+    int halfW = (rc.right - pad * 2 - S(16)) / 2;
+    RECT idleCard = g_langAr
+        ? (RECT){rc.right - pad - halfW, y, rc.right - pad, y + S(104)}
+        : (RECT){pad, y, pad + halfW, y + S(104)};
+    RECT lowCard = g_langAr
+        ? (RECT){pad, y, pad + halfW, y + S(104)}
+        : (RECT){rc.right - pad - halfW, y, rc.right - pad, y + S(104)};
+    fillRound(mem, idleCard, S(16), RGB(32, 36, 44));
+    fillRound(mem, lowCard, S(16), RGB(32, 36, 44));
+    RECT il = {idleCard.left + S(20), y + S(14), idleCard.right - S(20),
+               y + S(42)};
+    drawText(mem, tr(L"النوم عند الخمول", L"Idle sleep"), il,
+             RGB(146, 153, 165), 13, 1,
+             (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_VCENTER);
+    static const int mins[5] = {1, 3, 5, 10, 15};
+    int curMin = (d->idleSec + 30) / 60;
+    int mW = (idleCard.right - idleCard.left - S(40) - 4 * S(8)) / 5;
+    for (int i = 0; i < 5; i++) {
+        int x = g_langAr
+            ? idleCard.right - S(20) - mW - i * (mW + S(8))
+            : idleCard.left + S(20) + i * (mW + S(8));
+        RECT chip = {x, y + S(52), x + mW, y + S(88)};
+        WCHAR t[16]; _snwprintf(t, 16, L"%d", mins[i]);
+        drawChip(mem, chip, t, curMin == mins[i], ZA_IDLE, mins[i]);
+    }
+    RECT ll = {lowCard.left + S(20), y + S(14), lowCard.right - S(20),
+               y + S(42)};
+    drawText(mem, tr(L"وضع توفير الطاقة عند", L"Low-power mode at"), ll,
+             RGB(146, 153, 165), 13, 1,
+             (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_VCENTER);
+    WCHAR lv[24];
+    if (d->lowThr >= 0) _snwprintf(lv, 24, L"%d%%", d->lowThr);
+    else copyW(lv, 24, L"-");
+    RECT minus = {lowCard.left + S(20), y + S(52), lowCard.left + S(64),
+                  y + S(88)};
+    RECT plus = {lowCard.right - S(64), y + S(52), lowCard.right - S(20),
+                 y + S(88)};
+    RECT mid = {minus.right, y + S(52), plus.left, y + S(88)};
+    drawChip(mem, minus, L"-", 0, ZA_LOWTHR_MINUS, 0);
+    drawChip(mem, plus, L"+", 0, ZA_LOWTHR_PLUS, 0);
+    drawText(mem, lv, mid, accentColor(), 16, 1,
+             DT_CENTER | DT_VCENTER);
+    y += S(124);
+    RECT st = {pad, y, rc.right - pad, y + S(34)};
+    drawText(mem, g_mouseStatus, st, accentColor(), 13, 0,
+             (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_VCENTER);
+    y += S(38);
+    RECT hint = {pad, y, rc.right - pad, y + S(56)};
+    drawText(mem,
+             tr(L"كل تغيير ينكتب في ذاكرة الماوس ويبقى بدون WATTLY. "
+                "أغلق Synapse قبل التعديل عشان ما يتعارضون.",
+                L"Every change is written to the mouse and stays without "
+                "WATTLY. Close Synapse before editing."),
+             hint, RGB(146, 153, 165), 12, 0,
+             (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) |
+                 DT_WORDBREAK);
+}
+
+static void paintSidebar(HDC mem, RECT rc, RECT *content) {
+    int sw = S(216);
+    RECT side = g_langAr ? (RECT){rc.right - sw, 0, rc.right, rc.bottom}
+                         : (RECT){0, 0, sw, rc.bottom};
+    *content = g_langAr ? (RECT){0, 0, rc.right - sw, rc.bottom}
+                        : (RECT){sw, 0, rc.right, rc.bottom};
+    HBRUSH b = CreateSolidBrush(RGB(23, 26, 32));
+    FillRect(mem, &side, b); DeleteObject(b);
+    // logo mark: battery + signal
+    int lx = side.left + S(24), ly = S(26);
+    RECT logo = {lx, ly, lx + S(44), ly + S(44)};
+    fillRound(mem, logo, S(12), RGB(36, 38, 40));
+    HPEN pen = CreatePen(PS_SOLID, S(2), RGB(245, 245, 245));
+    HGDIOBJ op = SelectObject(mem, pen);
+    HGDIOBJ ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
+    RoundRect(mem, lx + S(8), ly + S(22), lx + S(32), ly + S(36), S(5), S(5));
+    SelectObject(mem, ob); SelectObject(mem, op); DeleteObject(pen);
+    RECT fill = {lx + S(11), ly + S(25), lx + S(24), ly + S(33)};
+    fillRound(mem, fill, S(3), accentColor());
+    pen = CreatePen(PS_SOLID, S(2), accentColor());
+    op = SelectObject(mem, pen);
+    Arc(mem, lx + S(12), ly + S(2), lx + S(32), ly + S(22),
+        lx + S(12), ly + S(12), lx + S(32), ly + S(12));
+    SelectObject(mem, op); DeleteObject(pen);
+    RECT brand = {lx + S(56), ly - S(2), side.right - S(16), ly + S(26)};
+    drawText(mem, L"WATTLY", brand, RGB(255, 255, 255), 19, 1,
+             DT_LEFT | DT_VCENTER);
+    RECT sub = {lx + S(56), ly + S(24), side.right - S(16), ly + S(44)};
+    drawText(mem, L"DEVICE MANAGEMENT", sub, RGB(150, 150, 150), 9, 0,
+             DT_LEFT | DT_VCENTER);
+    static const struct { int view; const WCHAR *ar; const WCHAR *en; } nav[] = {
+        {0, L"الرئيسية", L"Home"},
+        {6, L"الأجهزة", L"Devices"},
+        {7, L"الاتصالات", L"Connections"},
+        {3, L"الطاقة", L"Power"},
+        {4, L"السجل", L"Log"},
+        {1, L"الإعدادات", L"Settings"},
+        {9, L"مساعدة", L"Help"},
+    };
+    int y = S(108);
+    for (int i = 0; i < 7; i++) {
+        int v = nav[i].view;
+        if (g_mode == 0 && !(v == 0 || v == 6 || v == 1 || v == 9)) continue;
+        if (g_mode == 1 && v == 4) continue;
+        RECT item = {side.left + S(14), y, side.right - S(14), y + S(46)};
+        int active = g_view == nav[i].view ||
+                     (nav[i].view == 6 && (g_view == 2 || g_view == 5)) ||
+                     (nav[i].view == 1 && g_view == 8);
+        if (active) fillRound(mem, item, S(12), accentColor());
+        if (active) {
+            RECT bar = g_langAr
+                ? (RECT){item.left + S(14), y + S(19), item.left + S(22), y + S(27)}
+                : (RECT){item.right - S(22), y + S(19), item.right - S(14), y + S(27)};
+            fillRound(mem, bar, S(4), RGB(17, 19, 24));
+        }
+        RECT tr2 = {item.left + S(18), y, item.right - S(18), y + S(46)};
+        drawText(mem, tr(nav[i].ar, nav[i].en), tr2,
+                 active ? RGB(17, 19, 24) : RGB(146, 153, 165), 14,
+                 active, (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) |
+                             DT_VCENTER);
+        addZone(item, ZA_NAV, nav[i].view);
+        y += S(54);
+    }
+    // footer status
+    RECT foot = {side.left + S(20), rc.bottom - S(76),
+                 side.right - S(20), rc.bottom - S(20)};
+    WCHAR ft[128];
+    _snwprintf(ft, 128, tr(L"%d جهاز - فحص كل %d ثانية",
+                           L"%d devices - check every %ds"),
+               g_count, g_refreshSec);
+    drawText(mem, ft, foot, RGB(146, 153, 165), 11, 0,
+             (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) |
+                 DT_WORDBREAK);
+}
+static void paintDeviceCard(HDC mem, RECT card, Device *d, int idx) {
+    fillRound(mem, card, S(14), RGB(32, 36, 44));
+    addZone(card, ZA_CARD, idx);
+    int cx = g_langAr ? card.left + S(52) : card.right - S(52);
+    drawRing(mem, cx, card.top + (card.bottom - card.top) / 2, S(30),
+             d->percent);
+    if (effType(d) != 0)
+        drawShape(mem, g_langAr ? card.right - S(42) : card.left + S(42),
+                  card.top + S(42), effType(d), palette(d->colorIdx));
+    RECT nr, mr, sr;
+    UINT align;
+    if (g_langAr) {
+        nr = (RECT){card.left + S(100), card.top + S(18),
+                    card.right - S(84), card.top + S(48)};
+        mr = (RECT){card.left + S(100), card.top + S(48),
+                    card.right - S(84), card.top + S(72)};
+        sr = (RECT){card.left + S(100), card.top + S(72),
+                    card.right - S(84), card.top + S(96)};
+        align = DT_RIGHT | DT_RTLREADING;
+    } else {
+        nr = (RECT){card.left + S(84), card.top + S(18),
+                    card.right - S(100), card.top + S(48)};
+        mr = (RECT){card.left + S(84), card.top + S(48),
+                    card.right - S(100), card.top + S(72)};
+        sr = (RECT){card.left + S(84), card.top + S(72),
+                    card.right - S(100), card.top + S(96)};
+        align = DT_LEFT;
+    }
+    drawText(mem, d->displayName, nr, RGB(255, 255, 255), 16, 1,
+             align | DT_VCENTER);
+    WCHAR meta[160];
+    _snwprintf(meta, 160, L"%s - %s%s", sourceText(d->source),
+               d->connected == 0
+                   ? tr(L"غير متصل (آخر نسبة)", L"Disconnected (last level)")
+                   : tr(L"متصل", L"Connected"),
+               d->charging == 1 ? tr(L" - يشحن", L" - charging") : L"");
+    drawText(mem, meta, mr,
+             d->connected == 0 ? RGB(255, 170, 0) : RGB(146, 153, 165),
+             12, 0, align | DT_VCENTER);
+    // battery bar
+    RECT barBg = {sr.left, sr.top + S(6), sr.right, sr.top + S(14)};
+    fillRound(mem, barBg, S(4), RGB(58, 58, 58));
+    if (d->percent > 0) {
+        RECT barFg = barBg;
+        int w = (barBg.right - barBg.left) * d->percent / 100;
+        if (g_langAr) barFg.left = barBg.right - w;
+        else barFg.right = barBg.left + w;
+        fillRound(mem, barFg, S(4), levelColor(d->percent));
+    }
+}
+static void paintDashboard(HDC mem, RECT rc, int devicesOnly) {
+    int pad = S(28);
+    RECT title = {rc.left + pad, S(22), rc.right - pad, S(58)};
+    drawText(mem,
+             devicesOnly ? tr(L"الأجهزة", L"Devices")
+                         : tr(L"لوحة التحكم", L"Dashboard"),
+             title, RGB(255, 255, 255), 24, 1,
+             (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_VCENTER);
+    RECT refresh = g_langAr
+        ? (RECT){rc.left + pad, S(24), rc.left + pad + S(120), S(58)}
+        : (RECT){rc.right - pad - S(120), S(24), rc.right - pad, S(58)};
+    fillRound(mem, refresh, S(9), accentColor());
+    drawText(mem, tr(L"تحديث الآن", L"Refresh"), refresh, RGB(0, 0, 0), 13,
+             1, DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
+    g_btnRefresh = refresh;
+    g_btnRefresh.left += g_zoneOffX; g_btnRefresh.right += g_zoneOffX;
+    int vis[MAX_DEVICES], nv = 0, connected = 0;
+    for (int i = 0; i < g_count; i++)
+        if (!g_dev[i].hidden) {
+            vis[nv++] = i;
+            if (g_dev[i].connected == 1) connected++;
+        }
+    int y = S(78);
+    if (!devicesOnly && nv > 0) {
+        // hero: pinned or lowest device
+        int hero = vis[0];
+        for (int i = 0; i < nv; i++) {
+            if (g_dev[vis[i]].pinned) { hero = vis[i]; break; }
+            if (g_dev[vis[i]].percent < g_dev[hero].percent) hero = vis[i];
+        }
+        Device *d = &g_dev[hero];
+        RECT heroCard = {rc.left + pad, y, rc.right - pad, y + S(190)};
+        fillRound(mem, heroCard, S(18), RGB(32, 36, 44));
+        addZone(heroCard, ZA_CARD, hero);
+        int cx = g_langAr ? heroCard.left + S(110) : heroCard.right - S(110);
+        drawRing(mem, cx, y + S(95), S(68), d->percent);
+        if (effType(d) != 0)
+            drawShape(mem, g_langAr ? heroCard.right - S(64)
+                                    : heroCard.left + S(64),
+                      y + S(64), effType(d), palette(d->colorIdx));
+        UINT align = g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT;
+        RECT nr = g_langAr
+            ? (RECT){heroCard.left + S(210), y + S(30),
+                     heroCard.right - S(120), y + S(72)}
+            : (RECT){heroCard.left + S(120), y + S(30),
+                     heroCard.right - S(210), y + S(72)};
+        drawText(mem, d->displayName, nr, RGB(255, 255, 255), 22, 1,
+                 align | DT_VCENTER);
+        RECT mr = nr; mr.top = y + S(74); mr.bottom = y + S(104);
+        WCHAR meta[160];
+        _snwprintf(meta, 160, L"%s - %s%s", sourceText(d->source),
+                   d->connected == 0 ? tr(L"غير متصل", L"Disconnected")
+                                     : tr(L"متصل", L"Connected"),
+                   d->charging == 1 ? tr(L" - يشحن", L" - charging") : L"");
+        drawText(mem, meta, mr, RGB(146, 153, 165), 14, 0,
+                 align | DT_VCENTER);
+        RECT sr = nr; sr.top = y + S(112); sr.bottom = y + S(156);
+        WCHAR stats[192];
+        _snwprintf(stats, 192,
+                   tr(L"%d جهاز ظاهر - %d متصل - أقل بطارية %d%%",
+                      L"%d devices - %d connected - lowest %d%%"),
+                   nv, connected, lowestPercent());
+        drawText(mem, stats, sr, accentColor(), 14, 1,
+                 align | DT_VCENTER);
+        y += S(210);
+    }
+    if (nv == 0) {
+        RECT card = {rc.left + pad, y, rc.right - pad, y + S(170)};
+        fillRound(mem, card, S(16), RGB(32, 36, 44));
+        RECT t1 = {card.left + S(28), y + S(24), card.right - S(28),
+                   y + S(62)};
+        drawText(mem,
+                 tr(L"ما لقيت أجهزة تعرض بطاريتها لويندوز",
+                    L"No devices report their battery to Windows"),
+                 t1, RGB(255, 255, 255), 17, 1,
+                 (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) |
+                     DT_VCENTER);
+        RECT t2 = {card.left + S(28), y + S(66), card.right - S(28),
+                   y + S(116)};
+        drawText(mem,
+                 tr(L"وصّل ماوسك أو سماعتك أو يد التحكم وبيظهر هنا تلقائيًا.",
+                    L"Connect your mouse, headset or controller and it "
+                    "appears here automatically."),
+                 t2, RGB(146, 153, 165), 13, 0,
+                 (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) |
+                     DT_WORDBREAK);
+        g_btnBt = g_langAr
+            ? (RECT){card.right - S(248), y + S(118), card.right - S(28),
+                     y + S(154)}
+            : (RECT){card.left + S(28), y + S(118), card.left + S(248),
+                     y + S(154)};
+        fillRound(mem, g_btnBt, S(9), accentColor());
+        g_btnBt.left += g_zoneOffX; g_btnBt.right += g_zoneOffX;
+        drawText(mem, tr(L"فتح إعدادات البلوتوث", L"Open Bluetooth settings"),
+                 (RECT){g_btnBt.left - g_zoneOffX, g_btnBt.top,
+                        g_btnBt.right - g_zoneOffX, g_btnBt.bottom},
+                 RGB(0, 0, 0), 13, 1,
+                 DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
+        return;
+    }
+    SetRectEmpty(&g_btnBt);
+    int cols = 2;
+    int gap = S(16);
+    int cardW = (rc.right - rc.left - pad * 2 - gap) / cols;
+    int cardH = S(112);
+    for (int i = 0; i < nv && i < 8; i++) {
+        int col = i % cols, row = i / cols;
+        int x = g_langAr
+            ? rc.right - pad - cardW - col * (cardW + gap)
+            : rc.left + pad + col * (cardW + gap);
+        RECT card = {x, y + row * (cardH + gap), x + cardW,
+                     y + row * (cardH + gap) + cardH};
+        if (card.bottom > rc.bottom - S(16)) break;
+        paintDeviceCard(mem, card, &g_dev[vis[i]], vis[i]);
+    }
+}
+static const WCHAR *connectionText(Device *d) {
+    if (d->pid[0]) {
+        if (_wcsicmp(d->pid, L"00de") == 0 || _wcsicmp(d->pid, L"00c0") == 0)
+            return tr(L"USB سلكي (HID)", L"USB wired (HID)");
+        return tr(L"مستقبل لاسلكي 2.4GHz", L"2.4GHz wireless receiver");
+    }
+    if (d->source == 1) return tr(L"بلوتوث منخفض الطاقة BLE", L"Bluetooth LE");
+    if (d->source == 2) return tr(L"لاسلكي Xbox", L"Xbox wireless");
+    if (d->source == 4) return tr(L"USB سلكي", L"USB wired");
+    return tr(L"بلوتوث", L"Bluetooth");
+}
+static const WCHAR *capabilityText(Device *d) {
+    if (d->pid[0]) {
+        if (d->controlState >= 3)
+            return tr(L"التحكم: مؤكد بالكتابة وإعادة القراءة",
+                      L"Control: write-verified");
+        if (d->controlState == 2)
+            return tr(L"التحكم: مقروء، الكتابة قيد التحقق",
+                      L"Control: read OK, write unverified");
+        return tr(L"التحكم: مكتشف، لم يُختبر بعد",
+                  L"Control: detected, untested");
+    }
+    return tr(L"البطارية فقط، لا تحكم", L"Battery only, no control");
+}
+static void paintConnections(HDC mem, RECT rc, int pad) {
+    paintHeader(mem, rc, pad, tr(L"الاتصالات", L"Connections"));
+    int y = S(72);
+    if (g_count == 0) {
+        drawRow(mem, rc, pad, y, tr(L"لا اتصالات ظاهرة", L"No connections"),
+                NULL, ZA_NONE, 0);
+        return;
+    }
+    for (int i = 0; i < g_count && y < rc.bottom - S(70); i++) {
+        Device *d = &g_dev[i];
+        WCHAR label[256], val[192];
+        _snwprintf(label, 256, L"%s", d->displayName);
+        if (d->pid[0])
+            _snwprintf(val, 192, L"%s - VID 1532 PID %s",
+                       connectionText(d), d->pid);
+        else
+            _snwprintf(val, 192, L"%s", connectionText(d));
+        drawRow(mem, rc, pad, y, label, val, ZA_CARD, i);
+        y += S(56);
+        RECT sub = {pad + S(16), y - S(14), rc.right - pad - S(16), y + S(8)};
+        WCHAR st[256];
+        _snwprintf(st, 256, L"%s - %s",
+                   d->connected == 0 ? tr(L"غير متصل", L"Disconnected")
+                                     : tr(L"متصل", L"Connected"),
+                   capabilityText(d));
+        drawText(mem, st, sub, RGB(146, 153, 165), 11, 0,
+                 (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) |
+                     DT_VCENTER);
+        y += S(14);
+    }
+}
+static void paintNotifications(HDC mem, RECT rc, int pad) {
+    paintHeader(mem, rc, pad, tr(L"التنبيهات", L"Notifications"));
+    int y = S(72);
+    WCHAR val[64];
+    drawRow(mem, rc, pad, y, tr(L"التنبيهات", L"Alerts"),
+            onOff(g_notifyEnabled), ZA_NOTIFY, 0);
+    y += S(56);
+    _snwprintf(val, 64, L"%d%%", g_threshold);
+    drawStepRow(mem, rc, pad, y, tr(L"حد التنبيه العام", L"Alert level"),
+                val, ZA_THRESH_MINUS, ZA_THRESH_PLUS);
+    y += S(56);
+    drawRow(mem, rc, pad, y, tr(L"تنبيه اكتمال الشحن", L"Fully-charged"),
+            onOff(g_fullNotify), ZA_FULL, 0);
+    y += S(56);
+    drawRow(mem, rc, pad, y, tr(L"تنبيه انقطاع الاتصال", L"Disconnect"),
+            onOff(g_disconnectNotify), ZA_DISCONNECT, 0);
+    y += S(56);
+    drawRow(mem, rc, pad, y,
+            tr(L"الهدوء أثناء اللعب بملء الشاشة", L"Quiet in fullscreen"),
+            onOff(g_quietFs), ZA_QUIET, 0);
+}
+
+static void paintHome(HDC mem, RECT rc) {
+    int pad = S(32);
+    SYSTEMTIME st; GetLocalTime(&st);
+    const WCHAR *greet = st.wHour < 12
+        ? tr(L"صباح الخير", L"Good morning")
+        : tr(L"مساء الخير", L"Good evening");
+    UINT align = g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT;
+    RECT gr = {rc.left + pad, S(30), rc.right - pad, S(78)};
+    drawText(mem, greet, gr, RGB(234, 232, 224), 30, 1, align | DT_VCENTER);
+    RECT sr = {rc.left + pad, S(78), rc.right - pad, S(106)};
+    WCHAR sub2[128];
+    if (g_lastUpdate[0])
+        _snwprintf(sub2, 128,
+                   tr(L"ملخص أجهزتك وحالتها الحالية. آخر تحديث %s",
+                      L"Your devices at a glance. Updated %s"),
+                   g_lastUpdate);
+    else
+        copyW(sub2, 128, tr(L"ملخص أجهزتك وحالتها الحالية.",
+                            L"A summary of your devices and their status."));
+    drawText(mem, sub2,
+             sr, RGB(146, 153, 165), 14, 0, align | DT_VCENTER);
+    RECT refresh = g_langAr
+        ? (RECT){rc.left + pad, S(36), rc.left + pad + S(120), S(72)}
+        : (RECT){rc.right - pad - S(120), S(36), rc.right - pad, S(72)};
+    fillRound(mem, refresh, S(9), accentColor());
+    drawText(mem, tr(L"تحديث الآن", L"Refresh"), refresh, RGB(0, 0, 0), 13,
+             1, DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
+    g_btnRefresh = refresh;
+    g_btnRefresh.left += g_zoneOffX; g_btnRefresh.right += g_zoneOffX;
+    int connected = 0, alerts = 0;
+    for (int i = 0; i < g_count; i++) {
+        if (g_dev[i].hidden) continue;
+        if (g_dev[i].connected == 1) connected++;
+        if (g_dev[i].connected == 0 ||
+            g_dev[i].percent <= effThreshold(&g_dev[i])) alerts++;
+    }
+    int y = S(128);
+    if (g_mode == 0) y = S(118);
+    int statW = (rc.right - rc.left - pad * 2 - 2 * S(16)) / 3;
+    const WCHAR *labels[3] = {tr(L"متصل", L"Connected"),
+                              tr(L"تنبيهات", L"Alerts"),
+                              tr(L"أقل بطارية", L"Lowest battery")};
+    WCHAR vals[3][24];
+    _snwprintf(vals[0], 24, L"%02d", connected);
+    _snwprintf(vals[1], 24, L"%02d", alerts);
+    if (lowestPercent() >= 0)
+        _snwprintf(vals[2], 24, L"%d%%", lowestPercent());
+    else copyW(vals[2], 24, L"-");
+    for (int i = 0; i < (g_mode == 0 ? 0 : 3); i++) {
+        int x = g_langAr
+            ? rc.right - pad - statW - i * (statW + S(16))
+            : rc.left + pad + i * (statW + S(16));
+        RECT card = {x, y, x + statW, y + S(104)};
+        fillRound(mem, card, S(14), RGB(32, 36, 44));
+        RECT lr = {card.left + S(20), y + S(16), card.right - S(20),
+                   y + S(42)};
+        drawText(mem, labels[i], lr, RGB(146, 153, 165), 13, 0,
+                 align | DT_VCENTER);
+        RECT vr = {card.left + S(20), y + S(42), card.right - S(20),
+                   y + S(92)};
+        drawText(mem, vals[i], vr,
+                 i == 1 && alerts > 0 ? RGB(255, 170, 0)
+                                      : RGB(234, 232, 224),
+                 30, 1, align | DT_VCENTER);
+    }
+    y += g_mode == 0 ? S(8) : S(132);
+    RECT hr = {rc.left + pad, y, rc.right - pad, y + S(36)};
+    drawText(mem, tr(L"أجهزتك", L"Your devices"), hr, RGB(234, 232, 224),
+             18, 1, align | DT_VCENTER);
+    y += S(46);
+    int shown = 0;
+    int gridW = g_mode == 0 ? (rc.right - rc.left - pad * 2)
+                            : (rc.right - rc.left - pad * 2 - S(16)) / 2;
+    int col = 0, rowY = y;
+    for (int i = 0; i < g_count; i++) {
+        Device *d = &g_dev[i];
+        if (d->hidden) continue;
+        if (rowY > rc.bottom - S(190)) break;
+        shown++;
+        int x = g_langAr
+            ? rc.right - pad - gridW - col * (gridW + S(16))
+            : rc.left + pad + col * (gridW + S(16));
+        int lift = i == g_hoverCard ? (int)(g_hoverLift * S(6)) : 0;
+        RECT card = {x, rowY - lift, x + gridW, rowY + S(176) - lift};
+        fillRound(mem, card, S(18), RGB(32, 36, 44));
+        addZone(card, ZA_CARD, i);
+        if (effType(d) != 0)
+            drawShapeBig(mem, x + gridW / 2, rowY + S(58) - lift, effType(d));
+        UINT al = g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT;
+        RECT nr = {card.left + S(20), rowY + S(112),
+                   card.right - S(20), rowY + S(138)};
+        drawText(mem, d->displayName, nr, RGB(234, 232, 224), 15, 1,
+                 al | DT_VCENTER);
+        RECT mr = {card.left + S(20), rowY + S(136),
+                   card.right - S(90), rowY + S(158)};
+        WCHAR meta[96];
+        _snwprintf(meta, 96, L"%s - %s", connectionText(d),
+                   d->connected == 0 ? tr(L"غير متصل", L"Offline")
+                   : d->charging == 1 ? tr(L"يشحن", L"Charging")
+                                      : tr(L"متصل", L"Online"));
+        drawText(mem, meta, mr,
+                 d->connected == 0 ? RGB(255, 170, 0) : RGB(146, 153, 165),
+                 11, 0, al | DT_VCENTER);
+        int ringCx = g_langAr ? card.left + S(46) : card.right - S(46);
+        if (d->percent >= 0)
+            drawRing(mem, ringCx, rowY + S(142) - lift, S(26),
+                     (int)(g_dispPct[i] + 0.5f));
+        else {
+            RECT wr = {ringCx - S(40), rowY + S(126) - lift,
+                       ringCx + S(40), rowY + S(158) - lift};
+            drawText(mem, tr(L"سلكي", L"Wired"), wr, accentColor(), 14, 1,
+                     DT_CENTER | DT_VCENTER |
+                         (g_langAr ? DT_RTLREADING : 0));
+        }
+        col++;
+        if (col >= (g_mode == 0 ? 1 : 2)) { col = 0; rowY += S(192); }
+    }
+    y = rowY + (col ? S(192) : 0);
+    if (shown == 0) {
+        RECT card = {rc.left + pad, y, rc.right - pad, y + S(120)};
+        fillRound(mem, card, S(14), RGB(32, 36, 44));
+        RECT t = {card.left + S(24), y + S(20), card.right - S(24),
+                  y + S(64)};
+        drawText(mem,
+                 tr(L"ما فيه أجهزة ظاهرة بعد. وصّل جهازك وبيظهر هنا.",
+                    L"No devices yet. Connect one and it appears here."),
+                 t, RGB(234, 232, 224), 15, 0, align | DT_WORDBREAK);
+        g_btnBt = g_langAr
+            ? (RECT){card.right - S(244), y + S(68), card.right - S(24),
+                     y + S(104)}
+            : (RECT){card.left + S(24), y + S(68), card.left + S(244),
+                     y + S(104)};
+        fillRound(mem, g_btnBt, S(9), accentColor());
+        drawText(mem, tr(L"فتح إعدادات البلوتوث", L"Open Bluetooth settings"),
+                 g_btnBt, RGB(0, 0, 0), 13, 1,
+                 DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
+        g_btnBt.left += g_zoneOffX; g_btnBt.right += g_zoneOffX;
+    } else {
+        SetRectEmpty(&g_btnBt);
+    }
+}
+
+static void paintHelp(HDC mem, RECT rc, int pad) {
+    paintHeader(mem, rc, pad, tr(L"مساعدة بسيطة", L"Simple help"));
+    UINT al = g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT;
+    static const WCHAR *stepsAr[5] = {
+        L"وصّل ماوسك أو سماعتك بالكمبيوتر مثل ما تسوي دائمًا.",
+        L"افتح WATTLY وبتشوف أجهزتك وبطاريتها في الرئيسية.",
+        L"اضغط أي جهاز عشان تشوف تفاصيله وتتحكم فيه.",
+        L"إذا قربت البطارية تخلص بيجيك تنبيه قبل ما يطفي الجهاز.",
+        L"التحديث يوصلك داخل البرنامج، اضغطه وبيتحمل بنفسه."};
+    static const WCHAR *stepsEn[5] = {
+        L"Connect your mouse or headset as you always do.",
+        L"Open WATTLY and see your devices and batteries at home.",
+        L"Tap any device to see details and control it.",
+        L"You get an alert before a battery runs out.",
+        L"Updates arrive in-app; tap once and it downloads itself."};
+    int y = S(84);
+    {
+        static const WCHAR *mAr[3] = {L"بسيط", L"متوسط", L"معقد"};
+        static const WCHAR *mEn[3] = {L"Simple", L"Medium", L"Advanced"};
+        int mw = (rc.right - pad * 2 - 2 * S(10)) / 3;
+        for (int i = 0; i < 3; i++) {
+            int x = g_langAr ? rc.right - pad - mw - i * (mw + S(10))
+                             : pad + i * (mw + S(10));
+            RECT chip = {x, y, x + mw, y + S(48)};
+            drawChip(mem, chip, g_langAr ? mAr[i] : mEn[i],
+                     g_mode == i, ZA_MODE_SET, i);
+        }
+        y += S(64);
+    }
+    for (int i = 0; i < 5; i++) {
+        RECT card = {pad, y, rc.right - pad, y + S(72)};
+        fillRound(mem, card, S(16), RGB(32, 36, 44));
+        int nx = g_langAr ? card.right - S(44) : card.left + S(44);
+        RECT num = {nx - S(22), y + S(14), nx + S(22), y + S(58)};
+        fillRound(mem, num, S(22), accentColor());
+        WCHAR n[4]; _snwprintf(n, 4, L"%d", i + 1);
+        drawText(mem, n, num, RGB(17, 19, 24), 18, 1,
+                 DT_CENTER | DT_VCENTER);
+        RECT trr = g_langAr
+            ? (RECT){card.left + S(24), y + S(10), card.right - S(84),
+                     y + S(62)}
+            : (RECT){card.left + S(84), y + S(10), card.right - S(24),
+                     y + S(62)};
+        drawText(mem, g_langAr ? stepsAr[i] : stepsEn[i], trr,
+                 RGB(234, 232, 224), 15, 0, al | DT_VCENTER | DT_WORDBREAK);
+        y += S(88);
+    }
+    drawRow(mem, rc, pad, y,
+            tr(L"يشتغل تلقائيًا مع ويندوز", L"Start with Windows"),
+            onOff(autostartEnabled()), ZA_AUTOSTART, 0);
+    y += S(68);
+    RECT note = {pad, y, rc.right - pad, y + S(64)};
+    drawText(mem,
+             tr(L"إذا طلع لك تحذير ويندوز عند أول تشغيل: اضغط More info ثم "
+                L"Run anyway. هذا طبيعي للبرامج الجديدة.",
+                L"If Windows warns on first run: tap More info, then "
+                L"Run anyway. Normal for new apps."),
+             note, RGB(146, 153, 165), 13, 0, al | DT_WORDBREAK);
+}
+static void paintWizard(HDC mem, RECT rc, int pad) {
+    UINT al = g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT;
+    static const WCHAR *titlesAr[6] = {
+        L"أهلًا بك في WATTLY", L"كيف تبي تجربتك؟", L"اختر لونك",
+        L"نسبة البطارية على الشاشة", L"شكل النسبة ومكانها",
+        L"آخر خطوة"};
+    static const WCHAR *titlesEn[6] = {
+        L"Welcome to WATTLY", L"How do you want it?", L"Pick your color",
+        L"On-screen battery", L"Shape and position", L"Last step"};
+    static const WCHAR *subsAr[6] = {
+        L"بنخصص البرنامج على ذوقك في ثواني، وتقدر تغيّر كل شيء بعدين من الإعدادات.",
+        L"بسيط للمبتدئ، متوسط للاستخدام اليومي، معقد للي يبي كل التفاصيل.",
+        L"اللون بينطبق على كل الواجهة.",
+        L"مربع صغير يوريك أقل بطارية، ويختفي تلقائيًا حماية لشاشات OLED.",
+        L"اختر الشكل، والمكان من الإعدادات أي وقت.",
+        L"يشتغل مع ويندوز تلقائيًا؟"};
+    static const WCHAR *subsEn[6] = {
+        L"Personalize in seconds; change anything later in settings.",
+        L"Simple for beginners, medium daily, advanced for details.",
+        L"Applies across the whole interface.",
+        L"A small badge for your lowest battery; auto-hides for OLED.",
+        L"Pick a shape; position anytime in settings.",
+        L"Start automatically with Windows?"};
+    int step = g_wizStep;
+    RECT trr = {pad, S(64), rc.right - pad, S(116)};
+    drawText(mem, g_langAr ? titlesAr[step] : titlesEn[step], trr,
+             RGB(234,232,224), 30, 1, al | DT_VCENTER);
+    RECT sr = {pad, S(116), rc.right - pad, S(160)};
+    drawText(mem, g_langAr ? subsAr[step] : subsEn[step], sr,
+             RGB(146,153,165), 15, 0, al | DT_WORDBREAK);
+    // progress dots
+    for (int i = 0; i < 6; i++) {
+        int cx = g_langAr ? rc.right - pad - S(14) - i * S(30)
+                          : pad + S(14) + i * S(30);
+        RECT dot = {cx - S(7), S(178), cx + S(7), S(192)};
+        fillRound(mem, dot, S(7),
+                  i <= step ? accentColor() : RGB(58,58,58));
+    }
+    static const WCHAR *optsAr[6][4] = {
+        {L"ابدأ التخصيص", NULL, NULL, NULL},
+        {L"بسيط", L"متوسط", L"معقد", NULL},
+        {L"ليموني", L"أزرق", L"بنفسجي", L"كهرماني"},
+        {L"مفعّلة", L"مطفأة", NULL, NULL},
+        {L"حلقة", L"حبة", L"شريط", L"رقم فقط"},
+        {L"نعم، شغّله مع ويندوز", L"لا، أشغّله بنفسي", NULL, NULL}};
+    static const WCHAR *optsEn[6][4] = {
+        {L"Start personalizing", NULL, NULL, NULL},
+        {L"Simple", L"Medium", L"Advanced", NULL},
+        {L"Lime", L"Blue", L"Violet", L"Amber"},
+        {L"On", L"Off", NULL, NULL},
+        {L"Ring", L"Pill", L"Bar", L"Number only"},
+        {L"Yes, start with Windows", L"No, I will open it", NULL, NULL}};
+    int sel = step == 1 ? g_mode : step == 2 ? g_theme
+              : step == 3 ? (g_overlayOn ? 0 : 1)
+              : step == 4 ? g_overlayShape
+              : step == 5 ? (autostartEnabled() ? 0 : 1) : -1;
+    int y = S(224);
+    for (int i = 0; i < 4; i++) {
+        const WCHAR *label = g_langAr ? optsAr[step][i] : optsEn[step][i];
+        if (!label) continue;
+        RECT card = {pad, y, rc.right - pad, y + S(68)};
+        fillRound(mem, card, S(16),
+                  sel == i ? accentColor() : RGB(32,36,44));
+        drawText(mem, label, card,
+                 sel == i ? RGB(17,19,24) : RGB(234,232,224), 17,
+                 sel == i, DT_CENTER | DT_VCENTER |
+                               (g_langAr ? DT_RTLREADING : 0));
+        addZone(card, ZA_WIZ_OPT, i);
+        y += S(84);
+    }
+    // next / back
+    RECT next = g_langAr
+        ? (RECT){pad, rc.bottom - S(96), pad + S(180), rc.bottom - S(44)}
+        : (RECT){rc.right - pad - S(180), rc.bottom - S(96),
+                 rc.right - pad, rc.bottom - S(44)};
+    fillRound(mem, next, S(14), accentColor());
+    drawText(mem,
+             step == 5 ? tr(L"ابدأ الاستخدام", L"Start using")
+                       : tr(L"التالي", L"Next"),
+             next, RGB(17,19,24), 16, 1,
+             DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
+    addZone(next, ZA_WIZ_NEXT, 0);
+    if (step > 0) {
+        RECT back = g_langAr
+            ? (RECT){rc.right - pad - S(140), rc.bottom - S(96),
+                     rc.right - pad, rc.bottom - S(44)}
+            : (RECT){pad, rc.bottom - S(96), pad + S(140),
+                     rc.bottom - S(44)};
+        fillRound(mem, back, S(14), RGB(32,36,44));
+        drawText(mem, tr(L"رجوع", L"Back"), back, RGB(234,232,224), 15, 0,
+                 DT_CENTER | DT_VCENTER |
+                     (g_langAr ? DT_RTLREADING : 0));
+        addZone(back, ZA_WIZ_BACK, 0);
+    }
+}
+static void paint(HWND hwnd) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hwnd, &ps);
+    RECT rc; GetClientRect(hwnd, &rc);
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+    HGDIOBJ ob = SelectObject(mem, bmp);
+    SetBkMode(mem, TRANSPARENT);
+    HBRUSH bg = CreateSolidBrush(RGB(17, 19, 24));
+    FillRect(mem, &rc, bg); DeleteObject(bg);
+    g_zoneCount = 0;
+    RECT content;
+    paintSidebar(mem, rc, &content);
+    int pad = S(28);
+    // cap content width and center it: no stretched rows on wide screens
+    int contentW = content.right - content.left;
+    int innerW = contentW > S(980) ? S(980) : contentW;
+    int centerOff = (contentW - innerW) / 2;
+    RECT inner = {0, 0, innerW, content.bottom};
+    int slidePx = (int)(g_slide * g_slide * S(42)) * (g_langAr ? -1 : 1);
+    g_zoneOffX = content.left + centerOff + slidePx;
+    SetViewportOrgEx(mem, content.left + centerOff + slidePx, 0, NULL);
+    if (g_view == 0) paintHome(mem, inner);
+    else if (g_view == 6) paintDashboard(mem, inner, 1);
+    else if (g_view == 3) paintHistory(mem, inner, pad);
+    else if (g_view == 4) paintLogs(mem, inner, pad);
+    else if (g_view == 5) paintMouse(mem, inner, pad);
+    else if (g_view == 7) paintConnections(mem, inner, pad);
+    else if (g_view == 8) paintNotifications(mem, inner, pad);
+    else if (g_view == 9) paintHelp(mem, inner, pad);
+    else if (g_view == 10) paintWizard(mem, inner, pad);
+    else paintSettings(mem, inner, pad);
+    SetViewportOrgEx(mem, 0, 0, NULL);
+    g_zoneOffX = 0;
+    {
+        DWORD el = GetTickCount() - g_startTick;
+        if (g_startTick && el < 1900) {
+            float t = el / 1900.0f;
+            float ease = 1 - (1 - t) * (1 - t) * (1 - t);
+            int alpha = (int)(255 * (1 - ease));
+            HDC tmp = CreateCompatibleDC(dc);
+            HBITMAP tb = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+            HGDIOBJ tob = SelectObject(tmp, tb);
+            HBRUSH bb = CreateSolidBrush(RGB(13, 15, 19));
+            FillRect(tmp, &rc, bb); DeleteObject(bb);
+            int cx = rc.right / 2, cy = rc.bottom / 2;
+            int r = (int)(S(54) * (0.7f + 0.3f * ease));
+            RECT logo = {cx - r, cy - r, cx + r, cy + r};
+            fillRound(tmp, logo, S(24), RGB(32, 36, 44));
+            RECT bt = {cx - S(120), cy + r + S(16), cx + S(120),
+                       cy + r + S(52)};
+            drawText(tmp, L"WATTLY", bt, RGB(255,255,255), 22, 1,
+                     DT_CENTER | DT_VCENTER);
+            BLENDFUNCTION bf = {AC_SRC_OVER, 0, (BYTE)alpha, 0};
+            AlphaBlend(mem, 0, 0, rc.right, rc.bottom, tmp, 0, 0,
+                       rc.right, rc.bottom, bf);
+            SelectObject(tmp, tob); DeleteObject(tb); DeleteDC(tmp);
+            startAnim();
+        }
+    }
+    BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, ob); DeleteObject(bmp); DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+}
+
+
+static void resizeWindow(void) {
+    static int sized = 0;
+    if (sized) { InvalidateRect(g_hwnd, NULL, FALSE); return; }
+    sized = 1;
+    RECT wr = {0, 0, S(1020), S(760)};
+    AdjustWindowRect(&wr, GetWindowLongW(g_hwnd, GWL_STYLE), FALSE);
+    SetWindowPos(g_hwnd, NULL, 0, 0, wr.right - wr.left, wr.bottom - wr.top,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void doRefresh(void) {
+    if (!g_hwnd) { refreshDevices(); return; }
+    if (InterlockedCompareExchange(&g_scanBusy, 1, 0) != 0) return;
+    HANDLE t = CreateThread(NULL, 0, scanThread, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+    else { InterlockedExchange(&g_scanBusy, 0); refreshDevices(); }
+    InvalidateRect(g_hwnd, NULL, FALSE);
+}
+static void applyScan(void) {
+    mergeFresh(g_fresh, g_freshN);
+    SYSTEMTIME st; GetLocalTime(&st);
+    startAnim();
+    if (g_overlay) {
+        int low = lowestPercent();
+        if (low != g_prevLowest) { g_prevLowest = low; placeOverlay(); }
+        InvalidateRect(g_overlay, NULL, FALSE);
+    }
+    _snwprintf(g_lastUpdate, 32, L"%02d:%02d:%02d",
+               st.wHour, st.wMinute, st.wSecond);
+    recordHistory();
+    updateTray();
+    checkLowBattery();
+    resizeWindow();
+    InvalidateRect(g_hwnd, NULL, FALSE);
+}
+
+static void showWindow(void) {
+    ShowWindow(g_hwnd, SW_SHOW);
+    SetForegroundWindow(g_hwnd);
+}
+
+static void trayMenu(HWND hwnd) {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, IDM_OPEN, tr(L"فتح", L"Open"));
+    AppendMenuW(menu, MF_STRING, IDM_REFRESH, tr(L"تحديث الآن", L"Refresh now"));
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING | (autostartEnabled() ? MF_CHECKED : 0),
+                IDM_AUTOSTART, tr(L"التشغيل مع ويندوز", L"Start with Windows"));
+    AppendMenuW(menu, MF_STRING | (g_notifyEnabled ? MF_CHECKED : 0),
+                IDM_NOTIFY, tr(L"تنبيه عند انخفاض البطارية", L"Low battery alerts"));
+    AppendMenuW(menu, MF_STRING, IDM_SETTINGS, tr(L"الإعدادات", L"Settings"));
+    AppendMenuW(menu, MF_STRING, IDM_LANG, g_langAr ? L"English" : L"العربية");
+    AppendMenuW(menu, MF_STRING, IDM_DIAG, tr(L"حفظ تقرير تشخيص", L"Save diagnostic report"));
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, IDM_QUIT, tr(L"خروج", L"Exit"));
+    POINT pt; GetCursorPos(&pt);
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
+    DestroyMenu(menu);
+}
+
+static void handleZone(HWND hwnd, int action, int idx) {
+    Device *d = (g_sel >= 0 && g_sel < g_count) ? &g_dev[g_sel] : NULL;
+    switch (action) {
+    case ZA_CARD: g_devTab = 0; setView(2, idx); return;
+    case ZA_DEVTAB: g_devTab = idx; setView(2, g_sel); return;
+    case ZA_GENERAL: setView(1, -1); return;
+    case ZA_BACK:
+        if (g_view == 5 && g_sel >= 0) { setView(2, g_sel); return; }
+        if (g_view == 2) { setView(6, -1); return; }
+        setView(0, -1); doRefresh(); return;
+    case ZA_NAV:
+        if (idx == 5) {
+            int found = -1;
+            for (int i = 0; i < g_count; i++)
+                if (g_dev[i].pid[0] && !g_dev[i].hidden) { found = i; break; }
+            if (found >= 0) {
+                setView(5, found);
+                mouseAsync(found, 0, 0, 0, 0, NULL, NULL, 0, 0);
+                InvalidateRect(hwnd, NULL, FALSE);
+            } else {
+                setView(5, -1);
+            }
+            return;
+        }
+        setView(idx, idx == 2 ? g_sel : -1);
+        if (idx == 0 || idx == 6) doRefresh();
+        return;
+    case ZA_NAME_SAVE:
+        if (d && g_editName) {
+            WCHAR buf[128] = L"";
+            GetWindowTextW(g_editName, buf, 128);
+            // trim spaces
+            WCHAR *start = buf;
+            while (*start == L' ') start++;
+            size_t len = wcslen(start);
+            while (len && start[len - 1] == L' ') start[--len] = 0;
+            copyW(d->displayName, 128, len ? start : d->name);
+            saveDeviceSettings(d);
+            updateTray();
+        }
+        break;
+    case ZA_SHAPE:
+        if (d) {
+            int cur = d->shapeOverride; // -1 auto, 0..4
+            d->shapeOverride = cur >= 4 ? -1 : cur + 1;
+            saveDeviceSettings(d);
+        }
+        break;
+    case ZA_COLOR:
+        if (d) { d->colorIdx = (d->colorIdx + 1) % 6; saveDeviceSettings(d); }
+        break;
+    case ZA_DEV_THRESH_MINUS:
+        if (d) {
+            int cur = d->threshold < 0 ? g_threshold : d->threshold;
+            cur -= 5;
+            d->threshold = cur < 5 ? -1 : cur;
+            saveDeviceSettings(d);
+        }
+        break;
+    case ZA_DEV_THRESH_PLUS:
+        if (d) {
+            int cur = d->threshold < 0 ? g_threshold : d->threshold;
+            cur += 5; if (cur > 50) cur = 50;
+            d->threshold = cur;
+            saveDeviceSettings(d);
+        }
+        break;
+    case ZA_DEV_ALERTS:
+        if (d) { d->alertOff = !d->alertOff; saveDeviceSettings(d); }
+        break;
+    case ZA_PIN:
+        if (d) {
+            int on = !d->pinned;
+            for (int i = 0; i < g_count; i++)
+                if (g_dev[i].pinned) {
+                    g_dev[i].pinned = 0;
+                    saveDeviceSettings(&g_dev[i]);
+                }
+            d->pinned = on;
+            saveDeviceSettings(d);
+            updateTray();
+        }
+        break;
+    case ZA_HIDE:
+        if (d) { d->hidden = !d->hidden; saveDeviceSettings(d); updateTray(); }
+        break;
+    case ZA_AUTOSTART: setAutostart(!autostartEnabled()); break;
+    case ZA_NOTIFY: g_notifyEnabled = !g_notifyEnabled; saveSettings(); break;
+    case ZA_THRESH_MINUS:
+        g_threshold -= 5; if (g_threshold < 5) g_threshold = 5;
+        saveSettings(); break;
+    case ZA_THRESH_PLUS:
+        g_threshold += 5; if (g_threshold > 50) g_threshold = 50;
+        saveSettings(); break;
+    case ZA_FULL: g_fullNotify = !g_fullNotify; saveSettings(); break;
+    case ZA_QUIET: g_quietFs = !g_quietFs; saveSettings(); break;
+    case ZA_LANG:
+        g_langSetting = (g_langSetting + 1) % 3;
+        g_langAr = g_langSetting == 1 ||
+                   (g_langSetting == 0 &&
+                    PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_ARABIC);
+        saveSettings();
+        setView(g_view, g_sel); // rebuild edit alignment
+        break;
+    case ZA_REFRESH_RATE: {
+        static const int rates[4] = {30, 60, 120, 300};
+        int i = 0;
+        while (i < 4 && rates[i] != g_refreshSec) i++;
+        g_refreshSec = rates[(i + 1) % 4];
+        saveSettings();
+        SetTimer(hwnd, ID_TIMER, g_refreshSec * 1000, NULL);
+        break;
+    }
+    case ZA_DIAG: writeDiagnostic(); break;
+    case ZA_HISTORY: setView(3, -1); return;
+    case ZA_HIST_DEV: {
+        int nv = 0;
+        for (int i = 0; i < g_count; i++) if (!g_dev[i].hidden) nv++;
+        if (nv > 0) g_histSel = (g_histSel + 1) % nv;
+        break;
+    }
+    case ZA_DISCONNECT:
+        g_disconnectNotify = !g_disconnectNotify; saveSettings(); break;
+    case ZA_EXPORT_CSV: exportHistory(0); break;
+    case ZA_UPDATE: {
+        if ((wcsstr(g_updateStatus, L"تحديث جديد") ||
+             wcsstr(g_updateStatus, L"available")) && g_updateUrl[0]) {
+            copyW(g_updateStatus, 128,
+                  tr(L"جارٍ تحميل التحديث...", L"Downloading update..."));
+            HANDLE th = CreateThread(NULL, 0, downloadThread, NULL, 0, NULL);
+            if (th) CloseHandle(th);
+        } else checkUpdate();
+        break;
+    }
+    case ZA_ABOUT: showAbout(hwnd); break;
+    case ZA_MODE: g_mode = (g_mode + 1) % 3; saveSettings(); break;
+    case ZA_MODE_SET: g_mode = idx; saveSettings(); break;
+    case ZA_WIZARD: g_wizStep = 0; setView(10, -1); return;
+    case ZA_WIZ_OPT:
+        if (g_wizStep == 1) g_mode = idx;
+        else if (g_wizStep == 2) g_theme = idx;
+        else if (g_wizStep == 3) { g_overlayOn = idx == 0; placeOverlay(); }
+        else if (g_wizStep == 4) { g_overlayShape = idx; placeOverlay(); }
+        else if (g_wizStep == 5) setAutostart(idx == 0);
+        saveSettings();
+        if (g_wizStep == 0) g_wizStep = 1;
+        break;
+    case ZA_WIZ_NEXT:
+        if (g_wizStep >= 5) { g_wizStep = 0; setView(0, -1); return; }
+        g_wizStep++;
+        break;
+    case ZA_WIZ_BACK:
+        if (g_wizStep > 0) g_wizStep--;
+        break;
+    case ZA_OVERLAY_SHAPE:
+        g_overlayShape = (g_overlayShape + 1) % 4; saveSettings();
+        placeOverlay(); break;
+    case ZA_THEME: g_theme = (g_theme + 1) % 4; saveSettings(); break;
+    case ZA_OVERLAY:
+        g_overlayOn = !g_overlayOn; saveSettings(); placeOverlay(); break;
+    case ZA_OVERLAY_POS:
+        g_overlayPos = (g_overlayPos + 1) % 4; saveSettings();
+        placeOverlay(); break;
+    case ZA_EXPORT_JSON: exportHistory(1); break;
+    case ZA_LOGS: setView(4, -1); return;
+    case ZA_MOUSE:
+        if (d) { setView(5, g_sel); mouseAsync(g_sel, 0, 0, 0, 0, NULL, NULL, 0, 0); }
+        break;
+    case ZA_DPI_MINUS: case ZA_DPI_PLUS: case ZA_DPI_PRESET:
+        if (d) {
+            int dpi = d->dpi > 0 ? d->dpi : 800;
+            if (action == ZA_DPI_MINUS) dpi -= 100;
+            else if (action == ZA_DPI_PLUS) dpi += 100;
+            else if (idx > 0) dpi = idx;
+            else {
+                static const int presets[5] = {400, 800, 1600, 3200, 6400};
+                int i = 0;
+                while (i < 5 && presets[i] <= dpi) i++;
+                dpi = presets[i % 5];
+            }
+            if (dpi < 100) dpi = 100;
+            if (dpi > 35000) dpi = 35000;
+            BYTE args[7] = {0, (BYTE)(dpi >> 8), (BYTE)dpi,
+                            (BYTE)(dpi >> 8), (BYTE)dpi, 0, 0};
+            mouseAsync(g_sel, 1, 0x04, 0x05, 7, args, L"DPI", 0, dpi);
+        }
+        break;
+    case ZA_STAGE:
+        if (d && idx >= 0 && idx < 5) {
+            g_stageSel = idx;
+            handleZone(hwnd, ZA_DPI_PRESET, d->stages[idx]);
+            return;
+        }
+        break;
+    case ZA_STAGE_MINUS: case ZA_STAGE_PLUS:
+        if (d) {
+            int v = d->stages[g_stageSel] +
+                    (action == ZA_STAGE_PLUS ? 100 : -100);
+            if (v < 100) v = 100;
+            if (v > 35000) v = 35000;
+            d->stages[g_stageSel] = v;
+            saveDeviceSettings(d);
+        }
+        break;
+    case ZA_POLLING:
+        if (d) {
+            int next = idx > 0 ? idx : d->polling == 125 ? 500
+                       : d->polling == 500 ? 1000 : 125;
+            BYTE code = next == 1000 ? 0x01 : next == 500 ? 0x02 : 0x08;
+            mouseAsync(g_sel, 1, 0x00, 0x05, 1, &code,
+                       tr(L"معدل الاستجابة", L"Polling rate"), 1, next);
+        }
+        break;
+    case ZA_IDLE:
+        if (d) {
+            static const int mins[5] = {1, 3, 5, 10, 15};
+            int cur = (d->idleSec + 30) / 60, i = 0;
+            while (i < 5 && mins[i] <= cur) i++;
+            int sec = (idx > 0 ? idx : mins[i % 5]) * 60;
+            BYTE args[2] = {(BYTE)(sec >> 8), (BYTE)sec};
+            mouseAsync(g_sel, 1, 0x07, 0x03, 2, args,
+                       tr(L"النوم عند الخمول", L"Idle sleep"), 2, sec);
+        }
+        break;
+    case ZA_LOWTHR_MINUS: case ZA_LOWTHR_PLUS:
+        if (d) {
+            int v = (d->lowThr >= 0 ? d->lowThr : 20) +
+                    (action == ZA_LOWTHR_PLUS ? 5 : -5);
+            if (v < 5) v = 5;
+            if (v > 50) v = 50;
+            BYTE code = (BYTE)((v * 255 + 50) / 100);
+            mouseAsync(g_sel, 1, 0x07, 0x01, 1, &code,
+                       tr(L"وضع توفير الطاقة في الماوس",
+                          L"Mouse low-power mode"), 3, v);
+        }
+        break;
+    default: break;
+    }
+    resizeWindow();
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == g_taskbarCreated && g_taskbarCreated != 0) {
+        Shell_NotifyIconW(NIM_ADD, &g_nid);
+        updateTray();
+        return 0;
+    }
+    switch (msg) {
+    case WM_SCAN_DONE:
+        applyScan();
+        return 0;
+    case WM_MOUSE_DONE:
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    case WM_CREATE: {
+        g_hwnd = hwnd;
+        memset(&g_nid, 0, sizeof(g_nid));
+        g_nid.cbSize = sizeof(g_nid);
+        g_nid.hWnd = hwnd;
+        g_nid.uID = ID_TRAY;
+        g_nid.uCallbackMessage = WM_TRAYICON;
+        g_nid.uVersion = NOTIFYICON_VERSION_4;
+        refreshDevices();
+        g_trayIcon = makeTrayIcon(lowestPercent());
+        g_nid.hIcon = g_trayIcon;
+        g_nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+        copyW(g_nid.szTip, 128, tr(L"بطارية الأجهزة اللاسلكية", L"Wireless device battery"));
+        Shell_NotifyIconW(NIM_ADD, &g_nid);
+        Shell_NotifyIconW(NIM_SETVERSION, &g_nid);
+        updateTray();
+        SetTimer(hwnd, ID_TIMER, g_refreshSec * 1000, NULL);
+        checkUpdate();
+        resizeWindow();
+        return 0;
+    }
+    case WM_TRAYICON:
+        if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == NIN_SELECT ||
+            LOWORD(lp) == NIN_KEYSELECT) {
+            if (IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_HIDE);
+            else { doRefresh(); showWindow(); }
+        } else if (LOWORD(lp) == WM_RBUTTONUP ||
+                   LOWORD(lp) == WM_CONTEXTMENU) {
+            trayMenu(hwnd);
+        }
+        return 0;
+    case WM_UPDATE_DONE:
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    case WM_TIMER:
+        if (wp == ID_ANIM) {
+            if (g_overlay && g_overlayOn &&
+                ((g_overlayUntil && GetTickCount() > g_overlayUntil) ||
+                 (g_hwnd && IsWindowVisible(g_hwnd))))
+                ShowWindow(g_overlay, SW_HIDE);
+            int busy = animStep();
+            if (g_startTick && GetTickCount() - g_startTick < 2000)
+                busy = 1;
+            if (!busy) KillTimer(hwnd, ID_ANIM);
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+        if (wp == ID_TIMER) {
+            SetTimer(hwnd, ID_TIMER, g_refreshSec * 1000, NULL); // back to slow cadence
+            doRefresh();
+        }
+        return 0;
+    case WM_DEVICECHANGE:
+        SetTimer(hwnd, ID_TIMER, 1500, NULL); // quick re-scan, then restore below
+        return 0;
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case IDM_OPEN: doRefresh(); showWindow(); break;
+        case IDM_REFRESH: doRefresh(); break;
+        case IDM_AUTOSTART:
+            setAutostart(!autostartEnabled());
+            InvalidateRect(hwnd, NULL, FALSE);
+            break;
+        case IDM_NOTIFY:
+            g_notifyEnabled = !g_notifyEnabled;
+            saveSettings();
+            break;
+        case IDM_LANG:
+            g_langAr = !g_langAr;
+            g_langSetting = g_langAr ? 1 : 2;
+            saveSettings();
+            doRefresh();
+            break;
+        case IDM_SETTINGS: showWindow(); setView(1, -1); break;
+        case IDM_DIAG: doRefresh(); writeDiagnostic(); break;
+        case IDM_QUIT: DestroyWindow(hwnd); break;
+        }
+        return 0;
+    case WM_LBUTTONDOWN: {
+        POINT pt = {LOWORD(lp), HIWORD(lp)};
+        if (g_view == 5 && g_sel >= 0 && g_sel < g_count &&
+            PtInRect(&g_dpiSlider, pt)) {
+            g_dragDpi = 1;
+            SetCapture(hwnd);
+            int w = g_dpiSlider.right - g_dpiSlider.left;
+            int rel = g_langAr ? g_dpiSlider.right - pt.x
+                               : pt.x - g_dpiSlider.left;
+            int dpi = 100 + rel * 6300 / (w > 0 ? w : 1);
+            dpi = (dpi + 50) / 100 * 100;
+            if (dpi < 100) dpi = 100;
+            if (dpi > 6400) dpi = 6400;
+            g_dragVal = dpi;
+            g_dev[g_sel].dpi = dpi; // live preview while dragging
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+        for (int i = g_zoneCount - 1; i >= 0; i--) {
+            if (PtInRect(&g_zones[i].r, pt)) {
+                handleZone(hwnd, g_zones[i].action, g_zones[i].idx);
+                return 0;
+            }
+        }
+        if (g_view != 0 && g_view != 6) return 0;
+        if (PtInRect(&g_btnRefresh, pt)) doRefresh();
+        else if (!IsRectEmpty(&g_btnBt) && PtInRect(&g_btnBt, pt)) {
+            ShellExecuteW(NULL, L"open", L"ms-settings:bluetooth", NULL, NULL,
+                          SW_SHOWNORMAL);
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        if (!g_dragDpi) {
+            POINT pt = {LOWORD(lp), HIWORD(lp)};
+            int hov = -1;
+            for (int i = g_zoneCount - 1; i >= 0; i--)
+                if (g_zones[i].action == ZA_CARD &&
+                    PtInRect(&g_zones[i].r, pt)) { hov = g_zones[i].idx; break; }
+            if (hov != g_hoverCard) {
+                g_hoverCard = hov;
+                SetCursor(LoadCursor(NULL, hov >= 0 ? IDC_HAND : IDC_ARROW));
+                startAnim();
+            }
+        }
+        if (g_dragDpi && g_sel >= 0 && g_sel < g_count) {
+            POINT pt = {LOWORD(lp), HIWORD(lp)};
+            int w = g_dpiSlider.right - g_dpiSlider.left;
+            int rel = g_langAr ? g_dpiSlider.right - pt.x
+                               : pt.x - g_dpiSlider.left;
+            if (rel < 0) rel = 0;
+            if (rel > w) rel = w;
+            int dpi = 100 + rel * 6300 / (w > 0 ? w : 1);
+            dpi = (dpi + 25) / 50 * 50;
+            if (dpi < 100) dpi = 100;
+            if (dpi > 6400) dpi = 6400;
+            g_dragVal = dpi;
+            g_dev[g_sel].dpi = dpi;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP:
+        if (g_dragDpi) {
+            g_dragDpi = 0;
+            ReleaseCapture();
+            handleZone(hwnd, ZA_DPI_PRESET, g_dragVal); // write on release
+        }
+        return 0;
+    case WM_CTLCOLOREDIT: {
+        static HBRUSH editBg = NULL;
+        if (!editBg) editBg = CreateSolidBrush(RGB(52, 52, 52));
+        SetBkColor((HDC)wp, RGB(52, 52, 52));
+        SetTextColor((HDC)wp, RGB(255, 255, 255));
+        return (LRESULT)editBg;
+    }
+    case WM_SIZE:
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO *mmi = (MINMAXINFO *)lp;
+        mmi->ptMinTrackSize.x = S(900);
+        mmi->ptMinTrackSize.y = S(620);
+        return 0;
+    }
+    case WM_PAINT:
+        paint(hwnd);
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_DPICHANGED: {
+        g_scale = HIWORD(wp) / 96.0f;
+        RECT *r = (RECT *)lp;
+        SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left,
+                     r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        resizeWindow();
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
+    case WM_CLOSE:
+        ShowWindow(hwnd, SW_HIDE); // stay in tray
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, ID_TIMER);
+        Shell_NotifyIconW(NIM_DELETE, &g_nid);
+        if (g_trayIcon) DestroyIcon(g_trayIcon);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void showWindow(void);
+static LRESULT CALLBACK overlayProc(HWND hwnd, UINT msg, WPARAM wp,
+                                    LPARAM lp) {
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc; GetClientRect(hwnd, &rc);
+        HBRUSH bg = CreateSolidBrush(RGB(17, 19, 24));
+        FillRect(dc, &rc, bg); DeleteObject(bg);
+        SetBkMode(dc, TRANSPARENT);
+        int pct = lowestPercent();
+        WCHAR t[16];
+        if (pct >= 0) _snwprintf(t, 16, L"%d%%", pct);
+        else copyW(t, 16, L"-");
+        if (g_overlayShape == 0) {
+            if (pct >= 0)
+                drawRing(dc, rc.right / 2, rc.bottom / 2 - S(6), S(30), pct);
+            RECT trr = {0, rc.bottom - S(30), rc.right, rc.bottom - S(4)};
+            drawText(dc, t, trr, RGB(255,255,255), 14, 1,
+                     DT_CENTER | DT_VCENTER);
+        } else if (g_overlayShape == 1) {
+            RECT pill = {S(4), S(4), rc.right - S(4), rc.bottom - S(4)};
+            fillRound(dc, pill, S(22), RGB(32, 36, 44));
+            drawText(dc, t, pill, accentColor(), 18, 1,
+                     DT_CENTER | DT_VCENTER);
+        } else if (g_overlayShape == 2) {
+            RECT bar = {S(10), rc.bottom / 2 - S(7), rc.right - S(10),
+                        rc.bottom / 2 + S(7)};
+            fillRound(dc, bar, S(7), RGB(58, 58, 58));
+            if (pct > 0) {
+                RECT fill = bar;
+                fill.right = bar.left + (bar.right - bar.left) * pct / 100;
+                fillRound(dc, fill, S(7), levelColor(pct));
+            }
+            RECT trr = {0, S(6), rc.right, S(34)};
+            drawText(dc, t, trr, RGB(255,255,255), 15, 1,
+                     DT_CENTER | DT_VCENTER);
+        } else {
+            drawText(dc, t, rc, levelColor(pct < 0 ? 100 : pct), 16, 1,
+                     DT_CENTER | DT_VCENTER);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_LBUTTONDOWN) { showWindow(); return 0; }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static void placeOverlay(void) {
+    if (!g_overlay) return;
+    if (!g_overlayOn) { ShowWindow(g_overlay, SW_HIDE); return; }
+    if (g_hwnd && IsWindowVisible(g_hwnd)) {
+        ShowWindow(g_overlay, SW_HIDE); // not over WATTLY itself
+        return;
+    }
+    g_overlayUntil = GetTickCount() + 7000; // auto-hide: OLED safe
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int w = g_overlayShape == 1 ? S(132) : g_overlayShape == 3 ? S(76)
+                                                                : S(96);
+    int h = g_overlayShape == 1 ? S(48) : g_overlayShape == 3 ? S(40)
+                                                               : S(104);
+    int m = S(16) + (int)((GetTickCount() / 60000) % 3) * S(2); // pixel shift
+    int x = (g_overlayPos == 1 || g_overlayPos == 3)
+                ? wa.right - w - m : wa.left + m;
+    int y = g_overlayPos >= 2 ? wa.bottom - h - m : wa.top + m;
+    SetWindowPos(g_overlay, HWND_TOPMOST, x, y, w, h,
+                 SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    InvalidateRect(g_overlay, NULL, FALSE);
+}
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
+    (void)prev; (void)show;
+    g_inst = inst;
+    // single instance: second launch just shows the window
+    HANDLE mutex = CreateMutexW(NULL, TRUE, L"WirelessBatteryMonitor.Single");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND existing = FindWindowW(L"WirelessBatteryMonitorWnd", NULL);
+        if (existing) {
+            ShowWindow(existing, SW_SHOW);
+            SetForegroundWindow(existing);
+        }
+        return 0;
+    }
+    // DPI awareness (Win10 1703+), harmless elsewhere
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    typedef BOOL (WINAPI *PFN_DpiCtx)(HANDLE);
+    PFN_DpiCtx pDpi = (PFN_DpiCtx)GetProcAddress(user32, "SetProcessDpiAwarenessContext");
+    if (pDpi) pDpi((HANDLE)-4 /*PER_MONITOR_AWARE_V2*/);
+
+    loadSettings();
+    if (g_langSetting == 1) g_langAr = 1;
+    else if (g_langSetting == 2) g_langAr = 0;
+    else g_langAr = (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_ARABIC);
+    g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+
+    WNDCLASSW wc; memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = wndProc;
+    wc.hInstance = inst;
+    wc.lpszClassName = L"WirelessBatteryMonitorWnd";
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+    RegisterClassW(&wc);
+
+    // initial scale from primary monitor DPI
+    HDC dc = GetDC(NULL);
+    int dpi = GetDeviceCaps(dc, LOGPIXELSX);
+    ReleaseDC(NULL, dc);
+    if (dpi >= 72) g_scale = dpi / 96.0f;
+
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName,
+        L"WATTLY",
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT, S(440), S(420),
+        NULL, NULL, inst, NULL);
+    if (!hwnd) return 1;
+    g_startTick = GetTickCount();
+    {
+        WNDCLASSW oc; memset(&oc, 0, sizeof(oc));
+        oc.lpfnWndProc = overlayProc;
+        oc.hInstance = inst;
+        oc.lpszClassName = L"WattlyOverlay";
+        oc.hCursor = LoadCursorW(NULL, IDC_HAND);
+        RegisterClassW(&oc);
+        g_overlay = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED |
+                WS_EX_NOACTIVATE,
+            oc.lpszClassName, L"WATTLY", WS_POPUP, 0, 0, S(96), S(104),
+            NULL, NULL, inst, NULL);
+        if (g_overlay) {
+            SetLayeredWindowAttributes(g_overlay, 0, 238, LWA_ALPHA);
+            placeOverlay();
+        }
+    }
+
+    // dark title bar + rounded corners where supported
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    if (dwm) {
+        typedef HRESULT (WINAPI *PFN_DwmAttr)(HWND, DWORD, LPCVOID, DWORD);
+        PFN_DwmAttr fn = (PFN_DwmAttr)GetProcAddress(dwm, "DwmSetWindowAttribute");
+        if (fn) {
+            BOOL dark = TRUE; fn(hwnd, 20, &dark, sizeof(dark));
+            int round = 2; fn(hwnd, 33, &round, sizeof(round));
+        }
+        FreeLibrary(dwm);
+    }
+
+    int startInTray = cmd && containsI(cmd, L"/tray");
+    {
+        HKEY k; DWORD done = 0, sz = sizeof(done);
+        int chosen = 0;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                          L"Software\\WirelessBatteryMonitor", 0, KEY_READ,
+                          &k) == ERROR_SUCCESS) {
+            chosen = RegQueryValueExW(k, L"WizardVersion", NULL, NULL,
+                                      (BYTE *)&done, &sz) == ERROR_SUCCESS &&
+                     done >= 46;
+            RegCloseKey(k);
+        }
+        if (!chosen && !startInTray) {
+            // mark after showing; user picks on help page
+            if (RegCreateKeyExW(HKEY_CURRENT_USER,
+                                L"Software\\WirelessBatteryMonitor", 0, NULL,
+                                0, KEY_WRITE, NULL, &k, NULL) ==
+                ERROR_SUCCESS) {
+                DWORD one = 46;
+                RegSetValueExW(k, L"WizardVersion", 0, REG_DWORD,
+                               (BYTE *)&one, sizeof(one));
+                RegCloseKey(k);
+            }
+            g_view = 10;
+        }
+    }
+    if (!startInTray) {
+        showWindow();
+        HKEY k; DWORD done = 0, sz = sizeof(done);
+        int asked = 0;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\WirelessBatteryMonitor",
+                          0, KEY_READ, &k) == ERROR_SUCCESS) {
+            asked = RegQueryValueExW(k, L"FirstRunDone", NULL, NULL,
+                                     (BYTE *)&done, &sz) == ERROR_SUCCESS && done;
+            RegCloseKey(k);
+        }
+        if (!asked) {
+            setView(9, -1);
+            int ans = MessageBoxW(hwnd,
+                tr(L"تبغى التطبيق يشتغل تلقائيًا مع ويندوز؟\nتقدر تغيّرها أي وقت من الإعدادات.",
+                   L"Start automatically with Windows?\nYou can change this anytime in settings."),
+                L"WATTLY",
+                MB_YESNO | MB_ICONQUESTION | (g_langAr ? MB_RTLREADING : 0));
+            setAutostart(ans == IDYES);
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\WirelessBatteryMonitor",
+                                0, NULL, 0, KEY_WRITE, NULL, &k, NULL) == ERROR_SUCCESS) {
+                DWORD one = 1;
+                RegSetValueExW(k, L"FirstRunDone", 0, REG_DWORD,
+                               (BYTE *)&one, sizeof(one));
+                RegCloseKey(k);
+            }
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+    }
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if (mutex) CloseHandle(mutex);
+    return (int)msg.wParam;
+}
