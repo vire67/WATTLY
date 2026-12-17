@@ -90,7 +90,7 @@ static int g_wizStep = 0;
 static HWND g_overlay = NULL;
 static DWORD g_startTick = 0;
 static COLORREF accentColor(void) {
-    static const COLORREF a[4] = {RGB(197, 220, 155), RGB(140,190,255),
+    static const COLORREF a[4] = {RGB(168, 213, 186), RGB(140,190,255),
                                   RGB(190,160,255), RGB(255,205,120)};
     return a[g_theme & 3];
 }
@@ -1605,7 +1605,7 @@ static HFONT makeFont(int size, int bold) {
 static void fillRound(HDC dc, RECT r, int rad, COLORREF col) {
     HBRUSH br = CreateSolidBrush(col);
     HPEN pen = CreatePen(PS_SOLID, 1,
-                         col == RGB(26, 30, 39) ? RGB(54, 61, 76) : col);
+                         col == RGB(35, 39, 47) ? RGB(54, 61, 76) : col);
     HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
     RoundRect(dc, r.left, r.top, r.right, r.bottom, rad, rad);
     SelectObject(dc, ob); SelectObject(dc, op);
@@ -1864,7 +1864,7 @@ static void addZone(RECT r, int action, int idx) {
 }
 static COLORREF palette(int i) {
     static const COLORREF cols[6] = {
-        RGB(197, 220, 155), RGB(52, 199, 89), RGB(255, 170, 0),
+        RGB(168, 213, 186), RGB(52, 199, 89), RGB(255, 170, 0),
         RGB(255, 59, 48), RGB(191, 90, 242), RGB(240, 240, 240)};
     if (((i % 6) + 6) % 6 == 0) return accentColor();
     return cols[((i % 6) + 6) % 6];
@@ -1900,7 +1900,7 @@ static void drawGroup(HDC mem, RECT rc, int pad, int y, const WCHAR *label) {
 static void drawRowDesc(HDC mem, RECT rc, int pad, int y, const WCHAR *label,
                         const WCHAR *desc, const WCHAR *value, int action, int idx) {
     RECT card = {rc.left + pad, y, rc.right - pad, y + S(48)};
-    fillRound(mem, card, S(14), RGB(26, 30, 39));
+    fillRound(mem, card, S(14), RGB(35, 39, 47));
     UINT la = g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT;
     int vw = value ? S(118) : S(16);
     RECT lr = g_langAr ? (RECT){rc.left + pad + vw, y + S(4), rc.right - pad - S(18), y + S(25)}
@@ -1920,7 +1920,7 @@ static void drawRowDesc(HDC mem, RECT rc, int pad, int y, const WCHAR *label,
 static void drawRow(HDC mem, RECT rc, int pad, int y, const WCHAR *label,
                     const WCHAR *value, int action, int idx) {
     RECT card = {rc.left + pad, y, rc.right - pad, y + S(48)};
-    fillRound(mem, card, S(14), RGB(26, 30, 39));
+    fillRound(mem, card, S(14), RGB(35, 39, 47));
     UINT la = g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT;
     RECT lr = g_langAr ? (RECT){rc.left + pad + S(150), y, rc.right - pad - S(18), y + S(48)}
                        : (RECT){rc.left + pad + S(18), y, rc.right - pad - S(150), y + S(48)};
@@ -1939,7 +1939,7 @@ static void drawRow(HDC mem, RECT rc, int pad, int y, const WCHAR *label,
 static void drawStepRow(HDC mem, RECT rc, int pad, int y, const WCHAR *label,
                         const WCHAR *value, int minusA, int plusA) {
     RECT card = {rc.left + pad, y, rc.right - pad, y + S(48)};
-    fillRound(mem, card, S(14), RGB(26, 30, 39));
+    fillRound(mem, card, S(14), RGB(35, 39, 47));
     UINT la = g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT;
     RECT lr = {rc.left + pad + S(18), y, rc.right - pad - S(18), y + S(48)};
     drawText(mem, label, lr, RGB(240, 240, 240), 13, 0, la | DT_VCENTER);
@@ -1990,7 +1990,7 @@ static void paintSettings(HDC mem, RECT rc, int pad) {
         Device *d = &g_dev[g_sel];
         // hero: big product image, name, connection, battery ring
         RECT hero = {pad, y, rc.right - pad, y + S(132)};
-        fillRound(mem, hero, S(16), RGB(26, 30, 39));
+        fillRound(mem, hero, S(16), RGB(35, 39, 47));
         drawShapeBig(mem, g_langAr ? hero.right - S(76) : hero.left + S(76),
                      y + S(66), effType(d));
         drawRing(mem, g_langAr ? hero.left + S(64) : hero.right - S(64),
@@ -2027,7 +2027,7 @@ static void paintSettings(HDC mem, RECT rc, int pad) {
             RECT tab = {x, y, x + tabW, y + S(44)};
             int active = g_devTab == i;
             fillRound(mem, tab, S(10),
-                      active ? accentColor() : RGB(26, 30, 39));
+                      active ? accentColor() : RGB(35, 39, 47));
             drawText(mem, g_langAr ? tabsAr[i] : tabsEn[i], tab,
                      active ? RGB(0, 0, 0) : RGB(220, 220, 220), 14, active,
                      DT_CENTER | DT_VCENTER |
@@ -2072,7 +2072,7 @@ static void paintSettings(HDC mem, RECT rc, int pad) {
         if (g_devTab == 1) {
         // name row: edit control sits on top, save button beside it
         RECT card = {rc.left + pad, y, rc.right - pad, y + S(48)};
-        fillRound(mem, card, S(10), RGB(26, 30, 39));
+        fillRound(mem, card, S(10), RGB(35, 39, 47));
         RECT save = g_langAr ? (RECT){pad + S(10), y + S(6), pad + S(86),
                                       y + S(42)}
                              : (RECT){rc.right - pad - S(86), y + S(6),
@@ -2339,7 +2339,7 @@ static void paintHistory(HDC mem, RECT rc, int pad) {
         CloseHandle(f);
     }
     RECT chart = {pad, y, rc.right - pad, y + S(220)};
-    fillRound(mem, chart, S(12), RGB(26, 30, 39));
+    fillRound(mem, chart, S(12), RGB(35, 39, 47));
     int gx0 = chart.left + S(34), gx1 = chart.right - S(16);
     int gy0 = chart.top + S(16), gy1 = chart.bottom - S(30);
     HPEN grid = CreatePen(PS_SOLID, 1, RGB(70, 70, 70));
@@ -2433,7 +2433,7 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
     int y = S(72);
     // DPI hero card with slider
     RECT card = {pad, y, rc.right - pad, y + S(252)};
-    fillRound(mem, card, S(16), RGB(26, 30, 39));
+    fillRound(mem, card, S(16), RGB(35, 39, 47));
     RECT lab = {card.left + S(24), y + S(18), card.right - S(24),
                 y + S(48)};
     drawText(mem, L"DPI", lab, RGB(168, 175, 188), 14, 1,
@@ -2492,7 +2492,7 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
     y += S(64);
     // polling segmented
     RECT card2 = {pad, y, rc.right - pad, y + S(104)};
-    fillRound(mem, card2, S(16), RGB(26, 30, 39));
+    fillRound(mem, card2, S(16), RGB(35, 39, 47));
     RECT lab2 = {card2.left + S(24), y + S(14), card2.right - S(24),
                  y + S(42)};
     drawText(mem, tr(L"معدل الاستجابة", L"Polling rate"), lab2,
@@ -2517,8 +2517,8 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
     RECT lowCard = g_langAr
         ? (RECT){pad, y, pad + halfW, y + S(104)}
         : (RECT){rc.right - pad - halfW, y, rc.right - pad, y + S(104)};
-    fillRound(mem, idleCard, S(16), RGB(26, 30, 39));
-    fillRound(mem, lowCard, S(16), RGB(26, 30, 39));
+    fillRound(mem, idleCard, S(16), RGB(35, 39, 47));
+    fillRound(mem, lowCard, S(16), RGB(35, 39, 47));
     RECT il = {idleCard.left + S(20), y + S(14), idleCard.right - S(20),
                y + S(42)};
     drawText(mem, tr(L"النوم عند الخمول", L"Idle sleep"), il,
@@ -2568,39 +2568,27 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
                  DT_WORDBREAK);
 }
 
+
 static void paintTopBar(HDC mem, RECT rc, RECT *content) {
-    int bh = S(76);
-    *content = (RECT){0, bh, rc.right, rc.bottom};
-    RECT bar = {0, 0, rc.right, bh};
-    HBRUSH b = CreateSolidBrush(RGB(16, 19, 25));
-    FillRect(mem, &bar, b); DeleteObject(b);
-    RECT line = {0, bh - S(2), rc.right, bh};
-    fillRound(mem, line, 0, accentColor());
-    // brand at the reading-start edge
-    int lx = g_langAr ? rc.right - S(68) : S(24);
-    int ly = S(16);
-    RECT logo = {lx, ly, lx + S(44), ly + S(44)};
-    fillRound(mem, logo, S(12), RGB(36, 38, 40));
-    HPEN pen = CreatePen(PS_SOLID, S(2), RGB(245, 245, 245));
-    HGDIOBJ op = SelectObject(mem, pen);
-    HGDIOBJ ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
-    RoundRect(mem, lx + S(8), ly + S(22), lx + S(32), ly + S(36), S(5), S(5));
-    SelectObject(mem, ob); SelectObject(mem, op); DeleteObject(pen);
-    RECT fill = {lx + S(11), ly + S(25), lx + S(24), ly + S(33)};
-    fillRound(mem, fill, S(3), accentColor());
-    pen = CreatePen(PS_SOLID, S(2), accentColor());
-    op = SelectObject(mem, pen);
-    Arc(mem, lx + S(12), ly + S(2), lx + S(32), ly + S(22),
-        lx + S(12), ly + S(12), lx + S(32), ly + S(12));
-    SelectObject(mem, op); DeleteObject(pen);
-    RECT brand = g_langAr ? (RECT){lx - S(118), ly, lx - S(10), ly + S(26)}
-                          : (RECT){lx + S(54), ly, lx + S(162), ly + S(26)};
-    drawText(mem, L"WATTLY", brand, RGB(255, 255, 255), 18, 1,
-             (g_langAr ? DT_RIGHT : DT_LEFT) | DT_VCENTER);
-    RECT sub = brand; sub.top = ly + S(25); sub.bottom = ly + S(44);
-    drawText(mem, L"DEVICE MANAGEMENT", sub, RGB(150, 150, 150), 8, 0,
-             (g_langAr ? DT_RIGHT : DT_LEFT) | DT_VCENTER);
-    // horizontal pill navigation
+    // Simple, familiar layout: quiet sidebar + content.
+    int sw = S(216);
+    RECT side = g_langAr ? (RECT){rc.right - sw, 0, rc.right, rc.bottom}
+                         : (RECT){0, 0, sw, rc.bottom};
+    *content = g_langAr ? (RECT){0, 0, rc.right - sw, rc.bottom}
+                        : (RECT){sw, 0, rc.right, rc.bottom};
+    HBRUSH b = CreateSolidBrush(RGB(29, 33, 40));
+    FillRect(mem, &side, b); DeleteObject(b);
+    RECT sep = g_langAr ? (RECT){side.left, 0, side.left + 1, rc.bottom}
+                        : (RECT){side.right - 1, 0, side.right, rc.bottom};
+    b = CreateSolidBrush(RGB(52, 58, 68));
+    FillRect(mem, &sep, b); DeleteObject(b);
+    UINT align = g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT;
+    RECT brand = {side.left + S(20), S(22), side.right - S(20), S(54)};
+    drawText(mem, L"WATTLY", brand, RGB(245, 246, 248), 20, 1,
+             align | DT_VCENTER);
+    RECT sub = {side.left + S(20), S(54), side.right - S(20), S(76)};
+    drawText(mem, tr(L"بطاريات أجهزتك ببساطة", L"Your device batteries, simply"),
+             sub, RGB(168, 175, 188), 11, 0, align | DT_VCENTER);
     static const struct { int view; const WCHAR *ar; const WCHAR *en; } nav[] = {
         {0, L"الرئيسية", L"Home"},
         {6, L"الأجهزة", L"Devices"},
@@ -2610,60 +2598,47 @@ static void paintTopBar(HDC mem, RECT rc, RECT *content) {
         {1, L"الإعدادات", L"Settings"},
         {9, L"مساعدة", L"Help"},
     };
-    int x = g_langAr ? rc.right - S(206) : S(206);
+    int y = S(96);
     for (int i = 0; i < 7; i++) {
         int v = nav[i].view;
         if (g_mode == 0 && !(v == 0 || v == 6 || v == 1 || v == 9)) continue;
         if (g_mode == 1 && v == 4) continue;
-        const WCHAR *label = tr(nav[i].ar, nav[i].en);
-        int w = S(30) + (int)wcslen(label) * S(9);
-        RECT item = g_langAr ? (RECT){x - w, S(18), x, S(58)}
-                             : (RECT){x, S(18), x + w, S(58)};
+        RECT item = {side.left + S(14), y, side.right - S(14), y + S(44)};
         int active = g_view == nav[i].view ||
                      (nav[i].view == 6 && (g_view == 2 || g_view == 5)) ||
                      (nav[i].view == 1 && g_view == 8);
-        fillRound(mem, item, S(20),
-                  active ? accentColor() : RGB(26, 30, 39));
-        drawText(mem, label, item,
-                 active ? RGB(10, 12, 8) : RGB(190, 197, 210), 13, active,
-                 DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
+        if (active) fillRound(mem, item, S(10), RGB(46, 52, 62));
+        RECT lr = {item.left + S(16), y, item.right - S(16), y + S(44)};
+        drawText(mem, tr(nav[i].ar, nav[i].en), lr,
+                 active ? accentColor() : RGB(205, 211, 220), 14, active,
+                 align | DT_VCENTER);
         addZone(item, ZA_NAV, nav[i].view);
-        x += g_langAr ? -(w + S(8)) : (w + S(8));
+        y += S(50);
     }
-    // status pill at the far edge: lowest battery + device count
+    // status + update at the bottom, always visible
     WCHAR st[64];
     if (lowestPercent() >= 0)
-        _snwprintf(st, 64, tr(L"أقل بطارية %d%%", L"Lowest %d%%"),
+        _snwprintf(st, 64, tr(L"أقل بطارية %d%%", L"Lowest battery %d%%"),
                    lowestPercent());
     else
-        _snwprintf(st, 64, tr(L"%d جهاز", L"%d devices"), g_count);
-    int sw2 = S(34) + (int)wcslen(st) * S(8);
-    // visible update button: GitHub Releases only, current version shown
+        _snwprintf(st, 64, tr(L"%d جهاز متصل", L"%d devices"), g_count);
+    RECT sr = {side.left + S(20), rc.bottom - S(104), side.right - S(20),
+               rc.bottom - S(80)};
+    drawText(mem, st, sr, RGB(168, 175, 188), 12, 0, align | DT_VCENTER);
     int hasUpdate = wcsstr(g_updateStatus, L"تحديث جديد") ||
                     wcsstr(g_updateStatus, L"available");
     WCHAR upd[64];
-    _snwprintf(upd, 64, tr(L"تحديث %s", L"Update %s"), WATTLY_VERSION);
-    int uw = S(118);
-    RECT ubtn = g_langAr ? (RECT){S(20), S(18), S(20) + uw, S(58)}
-                         : (RECT){rc.right - S(20) - uw, S(18),
-                                  rc.right - S(20), S(58)};
-    fillRound(mem, ubtn, S(20), hasUpdate ? accentColor() : RGB(26, 30, 39));
-    drawText(mem, hasUpdate ? tr(L"يوجد تحديث", L"Update ready") : upd, ubtn,
-             hasUpdate ? RGB(10, 12, 8) : RGB(190, 197, 210), 12, 1,
+    _snwprintf(upd, 64, tr(L"التحديث %s", L"Update %s"), WATTLY_VERSION);
+    RECT ubtn = {side.left + S(14), rc.bottom - S(72), side.right - S(14),
+                 rc.bottom - S(24)};
+    fillRound(mem, ubtn, S(10), hasUpdate ? accentColor() : RGB(46, 52, 62));
+    drawText(mem, hasUpdate ? tr(L"يوجد تحديث جديد", L"Update available") : upd,
+             ubtn, hasUpdate ? RGB(20, 26, 22) : RGB(225, 230, 238), 13, 1,
              DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
     addZone(ubtn, ZA_UPDATE, 0);
-    RECT pill = g_langAr ? (RECT){S(28) + uw, S(20), S(28) + uw + sw2, S(56)}
-                         : (RECT){rc.right - S(28) - uw - sw2, S(20),
-                                  rc.right - S(28) - uw, S(56)};
-    if ((g_langAr && pill.right < x - S(12)) ||
-        (!g_langAr && pill.left > x + S(12))) {
-        fillRound(mem, pill, S(18), RGB(26, 30, 39));
-        drawText(mem, st, pill, accentColor(), 12, 1,
-                 DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
-    }
 }
 static void paintDeviceCard(HDC mem, RECT card, Device *d, int idx) {
-    fillRound(mem, card, S(14), RGB(26, 30, 39));
+    fillRound(mem, card, S(14), RGB(35, 39, 47));
     addZone(card, ZA_CARD, idx);
     int cx = g_langAr ? card.left + S(52) : card.right - S(52);
     drawRing(mem, cx, card.top + (card.bottom - card.top) / 2, S(30),
@@ -2747,7 +2722,7 @@ static void paintDashboard(HDC mem, RECT rc, int devicesOnly) {
         }
         Device *d = &g_dev[hero];
         RECT heroCard = {rc.left + pad, y, rc.right - pad, y + S(190)};
-        fillRound(mem, heroCard, S(18), RGB(26, 30, 39));
+        fillRound(mem, heroCard, S(18), RGB(35, 39, 47));
         addZone(heroCard, ZA_CARD, hero);
         int cx = g_langAr ? heroCard.left + S(110) : heroCard.right - S(110);
         drawRing(mem, cx, y + S(95), S(68), d->percent);
@@ -2783,7 +2758,7 @@ static void paintDashboard(HDC mem, RECT rc, int devicesOnly) {
     }
     if (nv == 0) {
         RECT card = {rc.left + pad, y, rc.right - pad, y + S(170)};
-        fillRound(mem, card, S(16), RGB(26, 30, 39));
+        fillRound(mem, card, S(16), RGB(35, 39, 47));
         RECT t1 = {card.left + S(28), y + S(24), card.right - S(28),
                    y + S(62)};
         drawText(mem,
@@ -2946,7 +2921,7 @@ static void paintHome(HDC mem, RECT rc) {
     int y = S(88);
     if (nv == 0) {
         RECT card = {rc.left + pad, y, rc.right - pad, y + S(180)};
-        fillRound(mem, card, S(24), RGB(26, 30, 39));
+        fillRound(mem, card, S(24), RGB(35, 39, 47));
         RECT t = {card.left + S(28), y + S(28), card.right - S(28),
                   y + S(84)};
         drawText(mem,
@@ -2976,9 +2951,9 @@ static void paintHome(HDC mem, RECT rc) {
              g_dev[vis[i]].percent < g_dev[hero].percent)) hero = vis[i];
     }
     Device *d = &g_dev[hero];
-    int heroH = g_mode == 0 ? S(330) : S(300);
+    int heroH = g_mode == 0 ? S(260) : S(240);
     RECT hc = {rc.left + pad, y, rc.right - pad, y + heroH};
-    fillRound(mem, hc, S(28), RGB(22, 26, 34));
+    fillRound(mem, hc, S(28), RGB(32, 36, 44));
     RECT accentBar = g_langAr
         ? (RECT){hc.right - S(8), y + S(28), hc.right - S(4), y + heroH - S(28)}
         : (RECT){hc.left + S(4), y + S(28), hc.left + S(8), y + heroH - S(28)};
@@ -2986,7 +2961,7 @@ static void paintHome(HDC mem, RECT rc) {
     addZone(hc, ZA_CARD, hero);
     int ringCx = g_langAr ? hc.left + S(150) : hc.right - S(150);
     if (d->percent >= 0)
-        drawRing(mem, ringCx, y + heroH / 2, S(104),
+        drawRing(mem, ringCx, y + heroH / 2, S(80),
                  (int)(g_dispPct[hero] + 0.5f));
     else {
         RECT wr = {ringCx - S(80), y + heroH / 2 - S(24),
@@ -2996,17 +2971,17 @@ static void paintHome(HDC mem, RECT rc) {
                  DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
     }
     if (effType(d) != 0) {
-        int oldHalf = g_shapeHalf; g_shapeHalf = S(82);
+        int oldHalf = g_shapeHalf; g_shapeHalf = S(64);
         drawShape(mem, g_langAr ? hc.right - S(120) : hc.left + S(120),
-                  y + S(96), effType(d), 0);
+                  y + S(76), effType(d), 0);
         g_shapeHalf = oldHalf;
     }
     RECT nr = g_langAr
-        ? (RECT){hc.left + S(290), y + S(150), hc.right - S(36), y + S(200)}
-        : (RECT){hc.left + S(36), y + S(150), hc.right - S(290), y + S(200)};
+        ? (RECT){hc.left + S(290), y + S(104), hc.right - S(36), y + S(150)}
+        : (RECT){hc.left + S(36), y + S(104), hc.right - S(290), y + S(150)};
     drawText(mem, d->displayName, nr, RGB(255, 255, 255), 27, 1,
              align | DT_VCENTER);
-    RECT mr = nr; mr.top = y + S(202); mr.bottom = y + S(234);
+    RECT mr = nr; mr.top = y + S(152); mr.bottom = y + S(182);
     WCHAR meta[192];
     _snwprintf(meta, 192, L"%s - %s%s", connectionText(d),
                d->connected == 0 ? tr(L"غير متصل (آخر نسبة)", L"Offline (last level)")
@@ -3017,7 +2992,7 @@ static void paintHome(HDC mem, RECT rc) {
     drawText(mem, meta, mr,
              d->connected == 0 ? RGB(255, 170, 0) : RGB(168, 175, 188),
              14, 0, align | DT_VCENTER);
-    RECT sr = nr; sr.top = y + S(238); sr.bottom = y + S(272);
+    RECT sr = nr; sr.top = y + S(186); sr.bottom = y + S(216);
     WCHAR stats[192];
     _snwprintf(stats, 192,
                tr(L"%d جهاز - %d متصل - %d تنبيه%s%s",
@@ -3036,7 +3011,7 @@ static void paintHome(HDC mem, RECT rc) {
         int lift = idx == g_hoverCard ? (int)(g_hoverLift * S(4)) : 0;
         RECT row = {rc.left + pad, y - lift, rc.right - pad,
                     y + S(88) - lift};
-        fillRound(mem, row, S(20), RGB(26, 30, 39));
+        fillRound(mem, row, S(20), RGB(35, 39, 47));
         addZone(row, ZA_CARD, idx);
         if (effType(o) != 0)
             drawShape(mem, g_langAr ? row.right - S(48) : row.left + S(48),
@@ -3105,7 +3080,7 @@ static void paintHelp(HDC mem, RECT rc, int pad) {
     }
     for (int i = 0; i < 6; i++) {
         RECT card = {pad, y, rc.right - pad, y + S(72)};
-        fillRound(mem, card, S(16), RGB(26, 30, 39));
+        fillRound(mem, card, S(16), RGB(35, 39, 47));
         int nx = g_langAr ? card.right - S(44) : card.left + S(44);
         RECT num = {nx - S(22), y + S(14), nx + S(22), y + S(58)};
         fillRound(mem, num, S(22), accentColor());
@@ -3236,7 +3211,7 @@ static void paint(HWND hwnd) {
     HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
     HGDIOBJ ob = SelectObject(mem, bmp);
     SetBkMode(mem, TRANSPARENT);
-    HBRUSH bg = CreateSolidBrush(RGB(13, 15, 19));
+    HBRUSH bg = CreateSolidBrush(RGB(24, 27, 33));
     FillRect(mem, &rc, bg); DeleteObject(bg);
     g_zoneCount = 0;
     RECT content;
@@ -3271,12 +3246,12 @@ static void paint(HWND hwnd) {
             HDC tmp = CreateCompatibleDC(dc);
             HBITMAP tb = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
             HGDIOBJ tob = SelectObject(tmp, tb);
-            HBRUSH bb = CreateSolidBrush(RGB(13, 15, 19));
+            HBRUSH bb = CreateSolidBrush(RGB(24, 27, 33));
             FillRect(tmp, &rc, bb); DeleteObject(bb);
             int cx = rc.right / 2, cy = rc.bottom / 2;
             int r = (int)(S(54) * (0.7f + 0.3f * ease));
             RECT logo = {cx - r, cy - r, cx + r, cy + r};
-            fillRound(tmp, logo, S(24), RGB(26, 30, 39));
+            fillRound(tmp, logo, S(24), RGB(35, 39, 47));
             RECT bt = {cx - S(120), cy + r + S(16), cx + S(120),
                        cy + r + S(52)};
             drawText(tmp, L"WATTLY", bt, RGB(255,255,255), 22, 1,
@@ -3816,7 +3791,7 @@ static LRESULT CALLBACK overlayProc(HWND hwnd, UINT msg, WPARAM wp,
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps; HDC dc = BeginPaint(hwnd, &ps);
         RECT rc; GetClientRect(hwnd, &rc);
-        HBRUSH bg = CreateSolidBrush(RGB(13, 15, 19));
+        HBRUSH bg = CreateSolidBrush(RGB(24, 27, 33));
         FillRect(dc, &rc, bg); DeleteObject(bg);
         SetBkMode(dc, TRANSPARENT);
         int pct = lowestPercent();
@@ -3831,7 +3806,7 @@ static LRESULT CALLBACK overlayProc(HWND hwnd, UINT msg, WPARAM wp,
                      DT_CENTER | DT_VCENTER);
         } else if (g_overlayShape == 1) {
             RECT pill = {S(4), S(4), rc.right - S(4), rc.bottom - S(4)};
-            fillRound(dc, pill, S(22), RGB(26, 30, 39));
+            fillRound(dc, pill, S(22), RGB(35, 39, 47));
             drawText(dc, t, pill, accentColor(), 18, 1,
                      DT_CENTER | DT_VCENTER);
         } else if (g_overlayShape == 2) {
