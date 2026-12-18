@@ -39,7 +39,7 @@
 
 typedef struct {
     WCHAR name[128];
-    int source; // 0 bluetooth, 1 BLE, 2 wireless
+    int source; // 0 bluetooth, 1 BLE, 2 wireless, 4 USB, 5 USB wired, 6 2.4GHz receiver
     int percent;      // 0..100, -1 unknown
     int connected;    // 1 yes, 0 no, -1 unknown
     int approx;       // percent is approximate (XInput levels)
@@ -142,6 +142,9 @@ static int g_langSetting = 0; // 0 auto (Windows), 1 Arabic, 2 English
 static const WCHAR *tr(const WCHAR *ar, const WCHAR *en) { return g_langAr ? ar : en; }
 static const WCHAR *sourceText(int code) {
     if (code == 1) return tr(L"بلوتوث منخفض الطاقة", L"Bluetooth LE");
+    if (code == 6) return tr(L"مستقبل لاسلكي 2.4GHz", L"2.4GHz wireless receiver");
+    if (code == 5) return tr(L"USB سلكي", L"USB wired");
+    if (code == 4) return tr(L"USB", L"USB");
     if (code == 2) return tr(L"لاسلكي", L"Wireless");
     return tr(L"بلوتوث", L"Bluetooth");
 }
@@ -218,7 +221,7 @@ static const BrandVid BRAND_VIDS[] = {
     {0x36A7, L"WLmouse", 1}, {0x33E4, L"G-Wolves", 1},
     {0x3057, L"VAXEE", 1}, {0x5253, L"MCHOSE", 0},
     {0x391D, L"VGN", 1}, {0x379A, L"HATOR", 1},
-    {0x3770, L"Hitscan", 1}, {0x093A, L"Ninjutso", 1},
+    {0x3770, L"Hitscan", 1}, {0x093A, L"Ninjutso", 1}, {0x2972, L"FiiO", 5},
     {0, NULL, 0}
 };
 static const WCHAR *BRAND_NAMES[] = {
@@ -682,6 +685,8 @@ static void scanRazer(Device *list, int *count) {
                     list[j].vid = 0x1532;
                     copyW(list[j].brand, 40, L"Razer");
                     list[j].protocol = 1;
+                    list[j].source = (_wcsicmp(pid, L"00de") == 0 ||
+                                      _wcsicmp(pid, L"00c0") == 0) ? 5 : 6;
                     if (list[j].controlState == 0) list[j].controlState = 1;
                     list[j].percent = percent;
                     list[j].connected = 1;
@@ -1356,6 +1361,9 @@ static const ModelInfo MODELS[] = {
     {0x0B05,0x1A72,L"ASUS ROG Gladius III Wireless",L"ASUS ROG",0},
     {0x0B05,0x197F,L"ASUS ROG Chakram X",L"ASUS ROG",0},
     {0x0B05,0x1A94,L"ASUS ROG Harpe Ace Aim Lab",L"ASUS ROG",0},
+    {0x0416,0x7372,L"Ajazz Gaming Keyboard",L"Ajazz",0},
+    {0x04D9,0xA09F,L"E-Signal LUOM G10 Mouse",L"E-Signal",0},
+    {0x2972,0x0077,L"FiiO K11",L"FiiO",0},
     {0,0,NULL,NULL,0}
 };
 static const ModelInfo *modelInfo(int vid, int pid) {
@@ -1596,6 +1604,9 @@ static void addVendorDevice(Device *list, int *count, const WCHAR *name,
             if (brand) copyW(list[j].brand, 40, brand);
             list[j].type = 1;
             list[j].protocol = protocol;
+            list[j].source = (protocol == PROTO_ENDGAME && pid == 0x1982) ||
+                             (protocol == PROTO_LOGITECH && devIndex == 0xFF)
+                                 ? 5 : 6;
             list[j].devIndex = devIndex;
             list[j].percent = percent;
             list[j].connected = 1;
@@ -1788,17 +1799,39 @@ static void scanVendorMice(Device *list, int *count) {
 }
 
 
+static int isKnownWiredUsb(int vid, int pid) {
+    // documented wired devices: never label these 2.4GHz
+    if (vid == 0x2972) return 1;                    // FiiO DAC/amp
+    if (vid == 0x0416 && pid == 0x7372) return 1;  // Ajazz wired keyboard
+    if (vid == 0x04D9 && pid == 0xA09F) return 1;  // E-Signal wired mouse
+    return 0;
+}
+static int isNonInputHid(int vid, const WCHAR *product,
+                         const WCHAR *friendly) {
+    if (vid == 0x048D) return 1; // ITE motherboard RGB/LED controller
+    static const WCHAR *const bad[] = {
+        L"USBDISPLAY", L"USB DISPLAY", L"Display", L"Monitor",
+        L"LED Controller", L"RGB Controller", L"GIGABYTE Device",
+        L"ITE Device", L"Billboard", NULL};
+    for (int i = 0; bad[i]; i++)
+        if (containsI(product, bad[i]) || containsI(friendly, bad[i]))
+            return 1;
+    return 0;
+}
 static void scanHidAll(Device *list, int *count) {
     static const GUID HID_GUID =
         {0x4D1E55B2,0xF16F,0x11CF,{0x88,0xCB,0x00,0x11,0x11,0x00,0x00,0x30}};
     HMODULE hid = LoadLibraryW(L"hid.dll");
     PFN_HidStr getProduct = hid ? (PFN_HidStr)GetProcAddress(hid, "HidD_GetProductString") : NULL;
     PFN_HidStr getMfr = hid ? (PFN_HidStr)GetProcAddress(hid, "HidD_GetManufacturerString") : NULL;
+    PFN_HidStr getSerial = hid ? (PFN_HidStr)GetProcAddress(hid, "HidD_GetSerialNumberString") : NULL;
     HDEVINFO set = SetupDiGetClassDevsW(&HID_GUID, NULL, NULL,
                                         DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
     if (set == INVALID_HANDLE_VALUE) { if (hid) FreeLibrary(hid); return; }
     SP_DEVICE_INTERFACE_DATA iface; iface.cbSize = sizeof(iface);
-    static WCHAR seenKey[96][224];
+    // dedup key: VID:PID:type, plus serial only when the device itself
+    // reports a real one (two physical twins with distinct serials stay)
+    static WCHAR seenKey[96][192];
     int nSeen = 0;
     for (DWORD i = 0; SetupDiEnumDeviceInterfaces(set, NULL, &HID_GUID, i, &iface); i++) {
         DWORD need = 0;
@@ -1821,7 +1854,7 @@ static void scanHidAll(Device *list, int *count) {
             SetupDiGetDeviceRegistryPropertyW(set, &dev, SPDRP_DEVICEDESC,
                 &rt, (PBYTE)friendly, sizeof(friendly), NULL);
         }
-        WCHAR product[128] = L"", mfr[128] = L"";
+        WCHAR product[128] = L"", mfr[128] = L"", serial[128] = L"";
         int type = 0;
         HANDLE h = CreateFileW(detail->DevicePath, 0,
                                FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -1829,72 +1862,70 @@ static void scanHidAll(Device *list, int *count) {
         if (h != INVALID_HANDLE_VALUE) {
             if (getProduct) getProduct(h, product, sizeof(product));
             if (getMfr) getMfr(h, mfr, sizeof(mfr));
+            if (getSerial) getSerial(h, serial, sizeof(serial));
             if (hid) type = hidUsageType(hid, h);
             CloseHandle(h);
         }
-        WCHAR norm[192];
-        normalizeHidPath(detail->DevicePath, norm, 192);
         free(detail);
         if (!parsed) continue;
+        if (isNonInputHid(vid, product, friendly)) continue;
         int typeHint = 0;
         const WCHAR *brand = brandFromVid(vid, &typeHint);
         if (!brand) brand = brandFromName(product[0] ? product : friendly);
         if (!brand && mfr[0]) brand = brandFromName(mfr);
-        if (type == 0) type = inferType(product[0] ? product : friendly);
+        const ModelInfo *mi2 = modelInfo(vid, pid);
+        if (vid == 0x2972) type = 5; // FiiO wired audio setup
+        if (type == 0) type = inferType(mi2 ? mi2->name :
+                                        (product[0] ? product : friendly));
         if (type == 0) type = typeHint;
-        int hasName = meaningfulName(product) || meaningfulName(friendly);
-        // list it if it is a real input device, a known brand, or named;
-        // skip anonymous vendor interfaces that would flood the list
-        if (type == 0 && !brand && !hasName) continue;
+        // only real input/setup devices: a meaningful name alone (display,
+        // LED controller, audio node) is not enough anymore
+        if (type == 0 && !mi2) continue;
+        if (type == 0) type = 1;
         if (vid == 0x1532 && type == 1) continue; // Razer scan owns Razer mice
-        {
-            int owned = 0;
-            for (int j = 0; j < *count; j++) {
-                int ep = (int)wcstoul(list[j].pid, NULL, 16);
-                if (list[j].vid == vid && ep == pid && list[j].protocol != 0)
-                    owned = 1;
-            }
-            if (owned) continue; // vendor protocol scan owns this device
+        // already listed by any source with same VID/PID/type: one device
+        int already = 0;
+        for (int j = 0; j < *count; j++) {
+            int ep = (int)wcstoul(list[j].pid, NULL, 16);
+            if (list[j].vid == vid && ep == pid && list[j].type == type)
+                already = 1;
         }
-        // dedup: same physical device (normalized path) + same type
-        WCHAR key[224];
-        _snwprintf(key, 224, L"%s|%d", norm, type);
+        if (already) continue;
+        WCHAR key[192];
+        if (meaningfulName(serial) && wcslen(serial) >= 4)
+            _snwprintf(key, 192, L"%04x:%04x:%d:%s", vid, pid, type, serial);
+        else
+            _snwprintf(key, 192, L"%04x:%04x:%d", vid, pid, type);
         int dup = 0;
         for (int j = 0; j < nSeen; j++)
             if (_wcsicmp(seenKey[j], key) == 0) dup = 1;
         if (dup) continue;
-        if (nSeen < 96) copyW(seenKey[nSeen++], 224, key);
+        if (nSeen < 96) copyW(seenKey[nSeen++], 192, key);
         WCHAR disp[128];
-        const ModelInfo *mi2 = modelInfo(vid, pid);
-        if (meaningfulName(product)) copyW(disp, 128, product);
-        else if (mi2) copyW(disp, 128, mi2->name);
+        if (mi2) copyW(disp, 128, mi2->name);
+        else if (meaningfulName(product)) copyW(disp, 128, product);
         else if (meaningfulName(friendly)) copyW(disp, 128, friendly);
         else {
             const WCHAR *kind = type == 1 ? tr(L"ماوس", L"Mouse")
                 : type == 2 ? tr(L"كيبورد", L"Keyboard")
                 : type == 3 ? tr(L"سماعة", L"Headset")
                 : type == 4 ? tr(L"يد تحكم", L"Controller")
+                : type == 5 ? tr(L"صوت سلكي", L"Wired audio")
                             : tr(L"جهاز", L"Device");
             if (brand) _snwprintf(disp, 128, L"%s %s", brand, kind);
             else _snwprintf(disp, 128, L"%s %04X:%04X", kind, vid, pid);
         }
-        // identical twins (two same mice) get numbered, not merged away
-        int sameName = 0;
-        for (int j = 0; j < *count; j++)
-            if (_wcsicmp(list[j].name, disp) == 0) sameName++;
-        WCHAR finalName[128];
-        if (sameName > 0)
-            _snwprintf(finalName, 128, L"%s (%d)", disp, sameName + 1);
-        else copyW(finalName, 128, disp);
+        int source = isKnownWiredUsb(vid, pid) ? 5 : 4; // USB, never 2.4GHz guess
         int before = *count;
-        addDevice(list, count, finalName, -1, 1, 0, 4);
+        addDevice(list, count, disp, -1, 1, 0, source);
         if (*count > before) {
             Device *d = &list[*count - 1];
             d->vid = vid;
             _snwprintf(d->pid, 8, L"%04x", pid);
             if (mi2) copyW(d->brand, 40, mi2->brand);
             else if (brand) copyW(d->brand, 40, brand);
-            if (type) d->type = type;
+            d->type = type;
+            d->source = source;
             g_diagHid++;
         }
     }
@@ -2492,7 +2523,7 @@ enum {
     ZA_STAGE_MINUS, ZA_STAGE_PLUS, ZA_BACKUP, ZA_RESTORE, ZA_UPDATE,
     ZA_ABOUT, ZA_MODE, ZA_THEME, ZA_OVERLAY, ZA_OVERLAY_POS,
     ZA_MODE_SET, ZA_OVERLAY_SHAPE, ZA_WIZ_OPT, ZA_WIZ_NEXT,
-    ZA_WIZ_BACK, ZA_WIZARD, ZA_REFRESH
+    ZA_WIZ_BACK, ZA_WIZARD, ZA_REFRESH, ZA_MOUSE_CARD
 };
 typedef struct { RECT r; int action; int idx; } Zone;
 static Zone g_zones[64];
@@ -2528,6 +2559,7 @@ static const WCHAR *shapeName(int t) {
     case 2: return tr(L"كيبورد", L"Keyboard");
     case 3: return tr(L"سماعة", L"Headset");
     case 4: return tr(L"يد تحكم", L"Controller");
+    case 5: return tr(L"صوت سلكي", L"Wired audio");
     default: return tr(L"بدون شكل", L"No shape");
     }
 }
@@ -2951,11 +2983,16 @@ static void setView(int view, int sel) {
     resizeWindow();
     if (view == 2 && g_devTab == 1 && sel >= 0 && sel < g_count && g_hwnd) {
         RECT rc; GetClientRect(g_hwnd, &rc);
-        int pad = S(28), y = S(76) + S(66) + S(148) + S(60);
-        int contentW = rc.right > S(980) ? S(980) : rc.right;
-        int contentLeft = (rc.right - contentW) / 2;
-        int x = contentLeft + (g_langAr ? pad + S(96) : pad + S(16));
-        int w = contentW - pad * 2 - S(112);
+        int pad = S(18);
+        int sideW = S(202), stripH = S(54);
+        int bodyLeft = g_langAr ? 0 : sideW;
+        int bodyW = rc.right - sideW;
+        int innerW = bodyW > S(980) ? S(980) : bodyW;
+        int innerLeft = bodyLeft + (bodyW - innerW) / 2;
+        int y = stripH + S(60) + S(148) + S(60);
+        int x = innerLeft + (g_langAr ? pad + S(96) : pad + S(16));
+        int w = innerW - pad * 2 - S(112);
+        if (w < S(80)) w = S(80);
         g_editName = CreateWindowExW(
             0, L"EDIT", g_dev[sel].displayName,
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL |
@@ -3146,10 +3183,9 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
     if (dpi > 6400) dpi = 6400;
     int knobX = track.left + (track.right - track.left) * (dpi - 100) / 6300;
     RECT filled = track;
-    if (g_langAr) filled.left = track.right - (knobX - track.left);
-    else filled.right = knobX;
+    filled.right = knobX; // numeric scale is LTR in both languages
     fillRound(mem, filled, S(6), accentColor());
-    int kx = g_langAr ? track.right - (knobX - track.left) : knobX;
+    int kx = knobX;
     HBRUSH kb = CreateSolidBrush(RGB(255, 255, 255));
     HGDIOBJ ob2 = SelectObject(mem, kb);
     Ellipse(mem, kx - S(13), y + S(121), kx + S(13), y + S(147));
@@ -3176,12 +3212,12 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
     }
     y += S(268);
     // edit selected stage value (saved locally, applied on tap)
-    WCHAR sv[64];
-    _snwprintf(sv, 64, L"%d: %d",
-               g_stageSel + 1, d->stages[g_stageSel]);
-    drawStepRow(mem, rc, pad, y,
-                tr(L"تعديل قيمة المرحلة المختارة", L"Edit selected stage"),
-                sv, ZA_STAGE_MINUS, ZA_STAGE_PLUS);
+    WCHAR sv[64], slab2[96];
+    _snwprintf(sv, 64, L"%d", d->stages[g_stageSel]);
+    _snwprintf(slab2, 96, tr(L"تعديل المرحلة %d", L"Edit stage %d"),
+               g_stageSel + 1);
+    drawStepRow(mem, rc, pad, y, slab2, sv,
+                ZA_STAGE_MINUS, ZA_STAGE_PLUS);
     y += S(64);
     if (d->protocol == 2) {
         drawRow(mem, rc, pad, y,
@@ -3277,12 +3313,12 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
 
 // ---------- design system: soft black, calm green, bento ----------
 #define COL_BG RGB(16, 17, 20)
-#define COL_CARD RGB(28, 30, 35)
+#define COL_CARD RGB(31, 34, 41)
 #define COL_CARD2 RGB(34, 37, 43)
-#define COL_LINE RGB(48, 53, 62)
+#define COL_LINE RGB(58, 64, 76)
 #define COL_TEXT RGB(242, 244, 246)
 #define COL_MUTED RGB(164, 171, 182)
-#define COL_GREEN RGB(52, 211, 153)
+#define COL_GREEN RGB(62, 224, 164)
 static void cardBg(HDC mem, RECT r) {
     fillRound(mem, r, S(16), COL_CARD);
     HPEN pen = CreatePen(PS_SOLID, 1, COL_LINE);
@@ -3482,35 +3518,78 @@ static void paintDeviceCard(HDC mem, RECT card, Device *d, int idx) {
     addZone(card, ZA_CARD, idx);
     UINT align = g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT;
     int h = card.bottom - card.top;
-    // name + status at top, product image corner
-    RECT nr = g_langAr
-        ? (RECT){card.left + S(16), card.top + S(12), card.right - S(76), card.top + S(40)}
-        : (RECT){card.left + S(76), card.top + S(12), card.right - S(16), card.top + S(40)};
-    drawText(mem, d->displayName, nr, COL_TEXT, 13, 1, align | DT_VCENTER);
-    if (effType(d) != 0)
-        drawShape(mem, g_langAr ? card.right - S(40) : card.left + S(40),
-                  card.top + S(40), effType(d), palette(d->colorIdx));
-    int dotX = g_langAr ? card.right - S(22) : card.left + S(22);
-    drawDot(mem, dotX, card.top + S(58),
-            d->connected == 0 ? RGB(255, 170, 0) : COL_GREEN);
+    int imgHalf = h > S(220) ? S(40) : S(30);
+    int imgCx = g_langAr ? card.right - S(18) - imgHalf
+                         : card.left + S(18) + imgHalf;
+    if (effType(d) != 0) {
+        int oldHalf = g_shapeHalf; g_shapeHalf = imgHalf;
+        drawShape(mem, imgCx, card.top + S(18) + imgHalf,
+                  effType(d) == 5 ? 3 : effType(d), palette(d->colorIdx));
+        g_shapeHalf = oldHalf;
+    }
+    int textL = g_langAr ? card.left + S(18) : card.left + S(36) + imgHalf * 2;
+    int textR = g_langAr ? card.right - S(36) - imgHalf * 2 : card.right - S(18);
+    RECT nr = {textL, card.top + S(14), textR, card.top + S(44)};
+    drawText(mem, d->displayName, nr, COL_TEXT, 14, 1, align | DT_VCENTER);
+    WCHAR sub[160];
+    _snwprintf(sub, 160, L"%s%s%s", shapeName(effType(d)),
+               d->brand[0] ? L" - " : L"", d->brand);
+    RECT sr = {textL, card.top + S(44), textR, card.top + S(68)};
+    drawText(mem, sub, sr, COL_MUTED, 11, 0, align | DT_VCENTER);
+    // connection pill + status dot
     WCHAR meta[160];
     _snwprintf(meta, 160, L"%s%s", connectionText(d),
                d->connected == 0 ? tr(L" - غير متصل", L" - offline")
-               : d->charging == 1 ? tr(L" - يشحن", L" - charging") : L"");
-    RECT mr = g_langAr
-        ? (RECT){card.left + S(16), card.top + S(44), card.right - S(34), card.top + S(72)}
-        : (RECT){card.left + S(34), card.top + S(44), card.right - S(16), card.top + S(72)};
-    drawText(mem, meta, mr,
-             d->connected == 0 ? RGB(255, 170, 0) : COL_MUTED, 11, 0,
-             align | DT_VCENTER);
-    // gauge ring + big percent in the middle
-    int cy = card.top + h / 2 + S(16);
-    int rr = h > S(170) ? S(46) : S(34);
-    drawRing(mem, (card.left + card.right) / 2, cy, rr,
-             d->percent >= 0 ? (int)(g_dispPct[idx] + 0.5f) : -1);
-    RECT bar = {card.left + S(18), card.bottom - S(26),
-                card.right - S(18), card.bottom - S(18)};
+               : d->charging == 1 ? tr(L" - يشحن", L" - charging")
+                                  : tr(L" - متصل", L" - connected"));
+    int pillW = S(215);
+    if (pillW > textR - textL) pillW = textR - textL;
+    RECT pill = g_langAr ? (RECT){textR - pillW, card.top + S(72), textR, card.top + S(100)}
+                         : (RECT){textL, card.top + S(72), textL + pillW, card.top + S(100)};
+    fillRound(mem, pill, S(14), RGB(24, 46, 38));
+    drawDot(mem, g_langAr ? pill.right - S(16) : pill.left + S(16),
+            card.top + S(86),
+            d->connected == 0 ? RGB(255, 170, 0) : COL_GREEN);
+    RECT pr = {pill.left + S(8), pill.top, pill.right - S(8), pill.bottom};
+    if (g_langAr) pr.right -= S(18); else pr.left += S(18);
+    drawText(mem, meta, pr, COL_GREEN, 11, 1,
+             DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
+    // percent or wired-connected, big and clear
+    int midY = card.top + h - S(96);
+    if (midY < card.top + S(108)) midY = card.top + S(108);
+    if (d->percent >= 0) {
+        WCHAR pct[24];
+        _snwprintf(pct, 24, L"%d%%", (int)(g_dispPct[idx] + 0.5f));
+        RECT br = {card.left + S(18), midY, card.right - S(18), midY + S(44)};
+        drawText(mem, pct, br, levelColor(d->percent), 30, 1,
+                 align | DT_VCENTER);
+    } else {
+        RECT br = {card.left + S(18), midY, card.right - S(18), midY + S(44)};
+        drawText(mem, d->type == 5 ? tr(L"متصل سلكيًا", L"Wired, connected")
+                                   : tr(L"متصل", L"Connected"),
+                 br, COL_GREEN, 20, 1, align | DT_VCENTER);
+    }
+    RECT bar = {card.left + S(18), card.bottom - S(44),
+                card.right - S(18), card.bottom - S(34)};
     drawBar(mem, bar, d->percent);
+    // control button only where a real control path exists
+    if (d->protocol == 1 || d->protocol == 2) {
+        RECT btn = g_langAr
+            ? (RECT){card.left + S(18), card.bottom - S(30),
+                     card.left + S(148), card.bottom - S(6)}
+            : (RECT){card.right - S(148), card.bottom - S(30),
+                     card.right - S(18), card.bottom - S(6)};
+        fillRound(mem, btn, S(12), COL_GREEN);
+        drawText(mem, tr(L"تحكم الماوس", L"Mouse control"), btn,
+                 RGB(8, 24, 18), 12, 1,
+                 DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
+        addZone(btn, ZA_MOUSE_CARD, idx);
+    } else {
+        RECT cr = {card.left + S(18), card.bottom - S(30),
+                   card.right - S(18), card.bottom - S(6)};
+        drawText(mem, capabilityText(d), cr, COL_MUTED, 11, 0,
+                 align | DT_VCENTER);
+    }
 }
 static void paintDashboard(HDC mem, RECT rc, int devicesOnly) {
     int pad = S(18);
@@ -3608,7 +3687,6 @@ static void paintDashboard(HDC mem, RECT rc, int devicesOnly) {
     if (rows < 1) rows = 1;
     int cardW = (rc.right - rc.left - pad * 2 - gap) / cols;
     int cardH = (rc.bottom - y - pad - gap * (rows - 1)) / rows;
-    if (cardH > S(250)) cardH = S(250);
     for (int i = 0; i < nv && i < 8; i++) {
         int col = i % cols, row = i / cols;
         int x = g_langAr
@@ -3626,10 +3704,12 @@ static const WCHAR *connectionText(Device *d) {
             return tr(L"USB سلكي (HID)", L"USB wired (HID)");
         return tr(L"مستقبل لاسلكي 2.4GHz", L"2.4GHz wireless receiver");
     }
-    if (d->protocol >= 2) return tr(L"مستقبل لاسلكي 2.4GHz", L"2.4GHz wireless receiver");
+    if (d->source == 5) return tr(L"USB سلكي", L"USB wired");
+    if (d->source == 6 || d->protocol >= 2)
+        return tr(L"مستقبل لاسلكي 2.4GHz", L"2.4GHz wireless receiver");
     if (d->source == 1) return tr(L"بلوتوث منخفض الطاقة BLE", L"Bluetooth LE");
     if (d->source == 2) return tr(L"لاسلكي Xbox", L"Xbox wireless");
-    if (d->source == 4) return tr(L"USB / مستقبل 2.4GHz", L"USB / 2.4GHz receiver");
+    if (d->source == 4) return tr(L"USB", L"USB");
     return tr(L"بلوتوث", L"Bluetooth");
 }
 static const WCHAR *capabilityText(Device *d) {
@@ -3646,10 +3726,12 @@ static const WCHAR *capabilityText(Device *d) {
     if (d->protocol == 3 || d->protocol == 4)
         return tr(L"بطارية مقروءة ببروتوكول الشركة، يحتاج تأكيد عتاد، لا تحكم",
                   L"Battery via vendor protocol, needs hardware confirm, no control");
+    if (d->type == 5)
+        return tr(L"تجهيزة سلكية - بلا بطارية", L"Wired setup - no battery");
     if (d->percent >= 0)
         return tr(L"بطارية مقروءة، لا تحكم", L"Battery read, no control");
-    return tr(L"متصل فقط، البطارية غير معروضة لويندوز",
-              L"Connected only; battery not exposed to Windows");
+    return tr(L"متصل فقط - لا بطارية معروضة",
+              L"Connected only - no battery reported");
 }
 static void paintConnections(HDC mem, RECT rc, int pad) {
     paintHeader(mem, rc, pad, tr(L"الاتصالات", L"Connections"));
@@ -3803,8 +3885,8 @@ static void paintHome(HDC mem, RECT rc) {
                connectionText(d),
                d->charging == 1 ? tr(L"يشحن الآن", L"Charging")
                                 : tr(L"متصل", L"Connected"));
-    RECT sr = {heroCard.left + S(20), heroCard.bottom - S(74),
-               heroCard.right - S(20), heroCard.bottom - S(12)};
+    RECT sr = {heroCard.left + S(20), heroCard.bottom - S(82),
+               heroCard.right - S(20), heroCard.bottom - S(10)};
     drawText(mem, stats, sr, COL_MUTED, 12, 0, align | DT_WORDBREAK);
     int others[MAX_DEVICES], no = 0;
     for (int i = 0; i < nv; i++) if (vis[i] != hero) others[no++] = vis[i];
@@ -4256,7 +4338,7 @@ static void handleZone(HWND hwnd, int action, int idx) {
     case ZA_SHAPE:
         if (d) {
             int cur = d->shapeOverride; // -1 auto, 0..4
-            d->shapeOverride = cur >= 4 ? -1 : cur + 1;
+            d->shapeOverride = cur >= 5 ? -1 : cur + 1;
             saveDeviceSettings(d);
         }
         break;
@@ -4380,6 +4462,12 @@ static void handleZone(HWND hwnd, int action, int idx) {
     case ZA_MOUSE:
         if (d) { setView(5, g_sel); mouseAsync(g_sel, 0, 0, 0, 0, NULL, NULL, 0, 0); }
         break;
+    case ZA_MOUSE_CARD:
+        if (idx >= 0 && idx < g_count) {
+            setView(5, idx);
+            mouseAsync(idx, 0, 0, 0, 0, NULL, NULL, 0, 0);
+        }
+        return;
     case ZA_DPI_MINUS: case ZA_DPI_PLUS: case ZA_DPI_PRESET:
         if (d) {
             int dpi = d->dpi > 0 ? d->dpi : 800;
@@ -4562,8 +4650,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_dragDpi = 1;
             SetCapture(hwnd);
             int w = g_dpiSlider.right - g_dpiSlider.left;
-            int rel = g_langAr ? g_dpiSlider.right - pt.x
-                               : pt.x - g_dpiSlider.left;
+            int rel = pt.x - g_dpiSlider.left; // LTR numeric scale
             int dpi = 100 + rel * 6300 / (w > 0 ? w : 1);
             dpi = (dpi + 50) / 100 * 100;
             if (dpi < 100) dpi = 100;
