@@ -57,6 +57,8 @@ typedef struct {
     int dpi, polling, idleSec, lowThr;
     int controlState; // 0 n/a, 1 detected, 2 read-ok, 3 write-verified
     int stages[5];    // editable DPI stages
+    int protocol;     // 0 none, 1 Razer, 2 Logitech, 3 SteelSeries, 4 Compx
+    int devIndex;     // Logitech HID++ device index
 } Device;
 
 static Device g_dev[MAX_DEVICES];
@@ -212,6 +214,11 @@ static const BrandVid BRAND_VIDS[] = {
     {0x1A2C, L"Attack Shark / Ajazz", 2},
     {0x1D57, L"AULA / Attack Shark", 0},
     {0x04D9, L"Redragon / Holtek", 0},
+    {0x373E, L"Attack Shark / LAMZU", 1}, {0x1915, L"Darmoshark / Ninjutso", 1},
+    {0x36A7, L"WLmouse", 1}, {0x33E4, L"G-Wolves", 1},
+    {0x3057, L"VAXEE", 1}, {0x5253, L"MCHOSE", 0},
+    {0x391D, L"VGN", 1}, {0x379A, L"HATOR", 1},
+    {0x3770, L"Hitscan", 1}, {0x093A, L"Ninjutso", 1},
     {0, NULL, 0}
 };
 static const WCHAR *BRAND_NAMES[] = {
@@ -674,6 +681,7 @@ static void scanRazer(Device *list, int *count) {
                     copyW(list[j].pid, 8, pid);
                     list[j].vid = 0x1532;
                     copyW(list[j].brand, 40, L"Razer");
+                    list[j].protocol = 1;
                     if (list[j].controlState == 0) list[j].controlState = 1;
                     list[j].percent = percent;
                     list[j].connected = 1;
@@ -785,7 +793,10 @@ static void razerClose(RazerConn *c) {
     memset(c, 0, sizeof(*c));
 }
 static WCHAR g_mouseStatus[160] = L"";
+static void logiMouseRead(Device *d);
+static void logiMouseWriteDpi(Device *d, int dpi);
 static void mouseReadAll(Device *d) {
+    if (d->protocol == 2) { logiMouseRead(d); return; }
     RazerConn c;
     if (!razerOpenPid(d->pid, &c)) {
         copyW(g_mouseStatus, 160,
@@ -815,6 +826,13 @@ static void mouseReadAll(Device *d) {
 static void mouseWrite(Device *d, BYTE cls, BYTE id, BYTE dataSize,
                        const BYTE *args, const WCHAR *what,
                        int verifyKind, int verifyValue) {
+    if (d->protocol == 2) {
+        if (verifyKind == 0) logiMouseWriteDpi(d, verifyValue);
+        else copyW(g_mouseStatus, 160,
+              tr(L"Logitech: التحكم الحالي DPI فقط، الباقي يحتاج اختبار",
+                 L"Logitech: DPI control only for now"));
+        return;
+    }
     RazerConn c;
     if (!razerOpenPid(d->pid, &c)) {
         copyW(g_mouseStatus, 160,
@@ -924,7 +942,10 @@ static void loadDeviceSettings(Device *d) {
     d->alertOff = regDword(k, L"AlertOff", 0) ? 1 : 0;
     d->pinned = regDword(k, L"Pinned", 0) ? 1 : 0;
     d->hidden = regDword(k, L"Hidden", 0) ? 1 : 0;
-    d->controlState = (int)regDword(k, L"ControlState", d->pid[0] ? 1 : 0);
+    {
+        int saved = (int)regDword(k, L"ControlState", 0);
+        if (saved > d->controlState) d->controlState = saved;
+    }
     for (int i = 0; i < 5; i++) {
         WCHAR kn[16]; _snwprintf(kn, 16, L"Stage%d", i);
         int v = (int)regDword(k, kn, (DWORD)d->stages[i]);
@@ -1155,6 +1176,570 @@ static int meaningfulName(const WCHAR *n) {
     for (int i = 0; bad[i]; i++) if (containsI(n, bad[i])) return 0;
     return 1;
 }
+// ---------- Source 6: vendor mouse protocols (battery first) ----------
+// Protocol facts from public documentation only (no GPL code copied):
+//  Logitech HID++ 2.0: vendor usage page 0xFF00/0xFF43, short report
+//    0x10 / long 0x11, root feature lookup, battery 0x1004/0x1000/0x1001,
+//    adjustable DPI 0x2201 (Solaar / Logitech cpg-docs feature lists).
+//  SteelSeries Aerox/Prime: 64-byte vendor report, battery query 0xD2
+//    (wireless) / 0x92, reply byte1 = charging bit + level in 5% steps
+//    (rivalcfg documentation).
+//  Compx receiver family (Pulsar/VXE/ATK/LAMZU/VGN/Redragon/Corsair
+//    Sabre and other 3554/373B/3710/391D/379A mice): 17-byte report
+//    id 0x08, command 0x03 online, 0x04 battery, checksum makes the
+//    17 bytes sum to 0x55 (Linux hid-pulsar / corsair-sabre notes).
+// Battery is read-only. The only write is Logitech DPI through the
+// documented 0x2201 feature, always verified by reading back, and only
+// on a device that itself reported that feature. Nothing is written
+// to an unknown device. Support state stays "needs hardware test"
+// until a real device answers and a write is read back equal.
+static int g_diagVendor = 0;
+
+// pure decoders (unit-tested in tests/test_protocols.c via copies)
+static int decodeSteelBattery(const BYTE *r, int n, int *charging) {
+    if (n < 2) return -1;
+    int v = r[1] & 0x7F;
+    if (charging) *charging = (r[1] & 0x80) ? 1 : 0;
+    if (v == 0) return -1;
+    int pct = (v - 1) * 5;
+    return pct > 100 ? 100 : pct;
+}
+static BYTE compxChecksum(const BYTE *buf, int n) {
+    int sum = 0;
+    for (int i = 0; i < n - 1; i++) sum += buf[i];
+    return (BYTE)((0x55 - (sum & 0xFF)) & 0xFF);
+}
+static int decodeCompxBattery(const BYTE *r, int n, int *charging) {
+    if (n < 5 || r[0] != 0x08 || r[1] != 0x04) return -1;
+    if (r[2] > 100) return -1;
+    if (charging) *charging = r[3] ? 1 : 0;
+    return r[2];
+}
+static int decodeLogiBattery(int feature, const BYTE *p, int *charging) {
+    // p = reply parameters after report id/index/feature/function
+    if (feature == 0x1004) { // unified: level, next, status
+        if (p[0] > 100) return -1;
+        if (charging) *charging = (p[2] == 1 || p[2] == 2) ? 1 : 0;
+        return p[0];
+    }
+    if (feature == 0x1000) { // status: level, next, status
+        if (p[0] > 100) return -1;
+        if (charging) *charging = (p[2] >= 1 && p[2] <= 4) ? 1 : 0;
+        return p[0];
+    }
+    if (feature == 0x1001) { // voltage mV big-endian -> rough percent
+        int mv = (p[0] << 8) | p[1];
+        if (mv < 3000 || mv > 4500) return -1;
+        if (charging) *charging = p[2] ? 1 : 0;
+        int pct = (mv - 3400) * 100 / 800;
+        return pct < 0 ? 0 : pct > 100 ? 100 : pct;
+    }
+    return -1;
+}
+
+// known models: name/brand/protocol facts from public compatibility
+// tables (Cheddar MIT table, rivalcfg, HaloBattery listings)
+typedef struct { int vid, pid; const WCHAR *name; const WCHAR *brand;
+                 int protocol; } ModelInfo;
+enum { PROTO_NONE = 0, PROTO_RAZER = 1, PROTO_LOGITECH = 2,
+       PROTO_STEELSERIES = 3, PROTO_COMPX = 4 };
+static const ModelInfo MODELS[] = {
+    // SteelSeries Aerox / Prime / Rival wireless (battery query)
+    {0x1038,0x1838,L"SteelSeries Aerox 3 Wireless",L"SteelSeries",3},
+    {0x1038,0x183A,L"SteelSeries Aerox 3 Wireless",L"SteelSeries",3},
+    {0x1038,0x1852,L"SteelSeries Aerox 5 Wireless",L"SteelSeries",3},
+    {0x1038,0x1854,L"SteelSeries Aerox 5 Wireless",L"SteelSeries",3},
+    {0x1038,0x1858,L"SteelSeries Aerox 9 Wireless",L"SteelSeries",3},
+    {0x1038,0x185A,L"SteelSeries Aerox 9 Wireless",L"SteelSeries",3},
+    {0x1038,0x185C,L"SteelSeries Aerox 5 Wireless",L"SteelSeries",3},
+    {0x1038,0x185E,L"SteelSeries Aerox 5 Wireless",L"SteelSeries",3},
+    {0x1038,0x1860,L"SteelSeries Prime Wireless",L"SteelSeries",3},
+    {0x1038,0x1862,L"SteelSeries Prime Wireless",L"SteelSeries",3},
+    {0x1038,0x1878,L"SteelSeries Aerox 3 Wireless",L"SteelSeries",3},
+    {0x1038,0x187A,L"SteelSeries Aerox 3 Wireless",L"SteelSeries",3},
+    {0x1038,0x1874,L"SteelSeries Prime Mini Wireless",L"SteelSeries",3},
+    {0x1038,0x1876,L"SteelSeries Prime Mini Wireless",L"SteelSeries",3},
+    {0x1038,0x1840,L"SteelSeries Aerox 3 Wireless",L"SteelSeries",3},
+    {0x1038,0x1842,L"SteelSeries Aerox 3 Wireless",L"SteelSeries",3},
+    {0x1038,0x1848,L"SteelSeries Aerox 3 Wireless",L"SteelSeries",3},
+    {0x1038,0x184A,L"SteelSeries Aerox 3 Wireless",L"SteelSeries",3},
+    {0x1038,0x1830,L"SteelSeries Rival 3 Wireless",L"SteelSeries",0},
+    {0x1038,0x1872,L"SteelSeries Rival 3 Wireless",L"SteelSeries",0},
+    // Corsair Sabre v2 Pro (Compx)
+    {0x1B1C,0x2B2A,L"Corsair Sabre v2 Pro Ultralight",L"Corsair",4},
+    {0x1B1C,0x2B34,L"Corsair Sabre v2 Pro MG",L"Corsair",4},
+    {0x1B1C,0x1B7F,L"Corsair Dark Core RGB Pro SE",L"Corsair",0},
+    {0x1B1C,0x1BA6,L"Corsair M65 RGB Ultra Wireless",L"Corsair",0},
+    {0x1B1C,0x1BB5,L"Corsair M75 Wireless",L"Corsair",0},
+    // HyperX Pulsefire (name; battery via PnP/BLE when exposed)
+    {0x03F0,0x028E,L"HyperX Pulsefire Haste Wireless",L"HyperX",0},
+    {0x03F0,0x048E,L"HyperX Pulsefire Haste Wireless",L"HyperX",0},
+    {0x03F0,0x0D97,L"HyperX Pulsefire Haste 2 Wireless",L"HyperX",0},
+    {0x03F0,0x0F98,L"HyperX Pulsefire Haste 2 Mini",L"HyperX",0},
+    {0x03F0,0x0DA0,L"HyperX Pulsefire Haste 2 Core",L"HyperX",0},
+    {0x03F0,0x0AB5,L"HyperX Pulsefire Saga Pro",L"HyperX",0},
+    {0x0951,0x16E1,L"HyperX Pulsefire Dart",L"HyperX",0},
+    // Glorious (name)
+    {0x258A,0x2022,L"Glorious Model O Wireless",L"Glorious",0},
+    {0x258A,0x2024,L"Glorious Model O- Wireless",L"Glorious",0},
+    {0x258A,0x2023,L"Glorious Model D Wireless",L"Glorious",0},
+    {0x258A,0x2025,L"Glorious Model D- Wireless",L"Glorious",0},
+    {0x258A,0x2033,L"Glorious Model O 2 Wireless",L"Glorious",0},
+    {0x258A,0x2027,L"Glorious Model O PRO Wireless",L"Glorious",0},
+    {0x258A,0x2034,L"Glorious Model D 2 PRO",L"Glorious",0},
+    // Compx family: Pulsar / VXE / ATK / LAMZU / VGN / Redragon / Zaopin
+    {0x3554,0xF507,L"Pulsar X2 V2",L"Pulsar",4},
+    {0x3554,0xF508,L"Pulsar X2H",L"Pulsar",4},
+    {0x3554,0xF509,L"Pulsar Xlite V3",L"Pulsar",4},
+    {0x3554,0xF58A,L"VXE Dragonfly R1 Pro",L"VXE",4},
+    {0x3554,0xF58C,L"VXE Dragonfly R1 Pro",L"VXE",4},
+    {0x3554,0xF58E,L"VXE R1 Pro Max",L"VXE",4},
+    {0x3554,0xF58F,L"VXE R1 SE+",L"VXE",4},
+    {0x373B,0x1085,L"VXE R1 SE+",L"VXE",4},
+    {0x373B,0x104D,L"VXE MAD R",L"VXE",4},
+    {0x373B,0x1040,L"VXE MAD R",L"VXE",4},
+    {0x373B,0x103F,L"VXE MAD R",L"VXE",4},
+    {0x373B,0x1272,L"ATK X1 Pro",L"ATK",4},
+    {0x373B,0x1273,L"ATK X1 Ultimate",L"ATK",4},
+    {0x373B,0x101A,L"ATK Fire X 8K",L"ATK",4},
+    {0x3554,0xF50D,L"LAMZU Atlantis V2",L"LAMZU",4},
+    {0x3554,0xF50F,L"LAMZU Atlantis / Thorn",L"LAMZU",4},
+    {0x3554,0xF510,L"LAMZU Atlantis / Thorn 4K",L"LAMZU",4},
+    {0x3554,0xF505,L"VGN Dragonfly 4K",L"VGN",4},
+    {0x3554,0xF506,L"VGN Dragonfly 4K",L"VGN",4},
+    {0x3554,0xF503,L"VGN Dragonfly F1",L"VGN",4},
+    {0x3554,0xF5D5,L"Redragon M991 / K1NG Max",L"Redragon",4},
+    {0x3554,0xF55D,L"Redragon M916 Pro",L"Redragon",4},
+    {0x3554,0xF55E,L"Redragon M913",L"Redragon",4},
+    {0x3554,0xF527,L"Zaopin Z2 4K",L"Zaopin",4},
+    {0x3554,0xF526,L"Zaopin Z2",L"Zaopin",4},
+    {0x3554,0xF567,L"AJAZZ AJ199 4K",L"Ajazz",4},
+    {0x3554,0xF514,L"AJAZZ AJ179 V2",L"Ajazz",4},
+    {0x3554,0xFB44,L"Attack Shark R11 Ultra",L"Attack Shark",4},
+    {0x3554,0xFB43,L"Attack Shark R11 Ultra",L"Attack Shark",4},
+    {0x260D,0x1074,L"DAREU A950",L"Dareu",4},
+    {0x260D,0x1084,L"DAREU A950",L"Dareu",4},
+    // Chinese name recognition (battery via PnP/BLE when exposed)
+    {0x1D57,0xFA60,L"Attack Shark X11 / X3 / X6",L"Attack Shark",0},
+    {0x1D57,0xFA62,L"Attack Shark X8",L"Attack Shark",0},
+    {0x1D57,0xFA65,L"Attack Shark X8",L"Attack Shark",0},
+    {0x1D57,0xFA55,L"Attack Shark X11",L"Attack Shark",0},
+    {0x3151,0x402D,L"AJAZZ AJ159 Pro / AJ179 Pro",L"Ajazz",0},
+    {0x3151,0x5007,L"AJAZZ AJ159 APEX",L"Ajazz",0},
+    {0x248A,0x5B2F,L"AJAZZ AJ159",L"Ajazz",0},
+    {0x249A,0x5C2F,L"AJAZZ AJ159P / AJ179 V2 MAX",L"Ajazz",0},
+    {0xA8A5,0x2255,L"AJAZZ AJ139 V2 MC",L"Ajazz",0},
+    {0x1915,0x0723,L"Darmoshark N5 / M3 PRO",L"Darmoshark",0},
+    {0x1915,0x0725,L"Darmoshark N5 / M3 PRO",L"Darmoshark",0},
+    {0x1915,0x0734,L"Darmoshark N5 / M3 PRO",L"Darmoshark",0},
+    {0x093A,0xEB02,L"Ninjutso Sora V3",L"Ninjutso",0},
+    {0x1915,0xAE1C,L"Ninjutso Sora V2",L"Ninjutso",0},
+    {0x36A7,0xA887,L"WLmouse Beast X",L"WLmouse",0},
+    {0x3367,0x1961,L"Endgame Gear XM2we",L"Endgame Gear",0},
+    {0x361D,0x0100,L"Finalmouse UltralightX",L"Finalmouse",0},
+    {0x3434,0xD048,L"Keychron M5",L"Keychron",0},
+    {0x2516,0x01B7,L"Cooler Master MM712",L"Cooler Master",0},
+    {0x2516,0x0169,L"Cooler Master MM731",L"Cooler Master",0},
+    {0x0B05,0x1A72,L"ASUS ROG Gladius III Wireless",L"ASUS ROG",0},
+    {0x0B05,0x197F,L"ASUS ROG Chakram X",L"ASUS ROG",0},
+    {0x0B05,0x1A94,L"ASUS ROG Harpe Ace Aim Lab",L"ASUS ROG",0},
+    {0,0,NULL,NULL,0}
+};
+static const ModelInfo *modelInfo(int vid, int pid) {
+    for (int i = 0; MODELS[i].name; i++)
+        if (MODELS[i].vid == vid && MODELS[i].pid == pid) return &MODELS[i];
+    return NULL;
+}
+
+typedef struct { USHORT usage, usagePage; USHORT inLen, outLen, featLen;
+                 BYTE rest[56]; } HidCaps2;
+static int hidCaps2(HMODULE hid, HANDLE h, HidCaps2 *out) {
+    PFN_HidPreparsed getP = (PFN_HidPreparsed)GetProcAddress(hid, "HidD_GetPreparsedData");
+    PFN_HidFreePreparsed freeP = (PFN_HidFreePreparsed)GetProcAddress(hid, "HidD_FreePreparsedData");
+    PFN_HidCaps getCaps = (PFN_HidCaps)GetProcAddress(hid, "HidP_GetCaps");
+    if (!getP || !freeP || !getCaps) return 0;
+    void *pre = NULL;
+    if (!getP(h, &pre) || !pre) return 0;
+    memset(out, 0, sizeof(*out));
+    LONG st = getCaps(pre, out);
+    freeP(pre);
+    return st == 0x110000;
+}
+// overlapped write+read exchange; returns bytes read or 0
+static int hidExchange(HANDLE h, const BYTE *out, int outLen,
+                       BYTE *in, int inCap, int timeoutMs,
+                       BYTE want0, int want1) {
+    OVERLAPPED ov; memset(&ov, 0, sizeof(ov));
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ov.hEvent) return 0;
+    DWORD written = 0;
+    if (!WriteFile(h, out, outLen, &written, &ov)) {
+        if (GetLastError() != ERROR_IO_PENDING ||
+            WaitForSingleObject(ov.hEvent, timeoutMs) != WAIT_OBJECT_0) {
+            CancelIo(h); CloseHandle(ov.hEvent); return 0;
+        }
+        GetOverlappedResult(h, &ov, &written, FALSE);
+    }
+    DWORD deadline = GetTickCount() + timeoutMs;
+    int got = 0;
+    while ((int)(deadline - GetTickCount()) > 0) {
+        ResetEvent(ov.hEvent);
+        DWORD read = 0;
+        memset(in, 0, inCap);
+        BOOL ok = ReadFile(h, in, inCap, &read, &ov);
+        if (!ok && GetLastError() == ERROR_IO_PENDING) {
+            DWORD wait = deadline - GetTickCount();
+            if (WaitForSingleObject(ov.hEvent, wait) != WAIT_OBJECT_0) {
+                CancelIo(h); break;
+            }
+            ok = GetOverlappedResult(h, &ov, &read, FALSE);
+        }
+        if (!ok || read == 0) break;
+        if (in[0] == want0 && (want1 < 0 || (read > 1 && in[1] == (BYTE)want1))) {
+            got = (int)read; break;
+        }
+        // unrelated input report (mouse movement etc.): keep waiting
+    }
+    CloseHandle(ov.hEvent);
+    return got;
+}
+
+// ---- Logitech HID++ 2.0 ----
+static int logiRequest(HANDLE h, BYTE devIdx, BYTE featIdx, BYTE func,
+                       const BYTE *params, int nParams, BYTE *reply,
+                       int replyCap) {
+    BYTE out[20]; memset(out, 0, sizeof(out));
+    out[0] = 0x11; out[1] = devIdx; out[2] = featIdx;
+    out[3] = (BYTE)((func << 4) | 0x0A); // software id 0xA
+    if (params && nParams) memcpy(out + 4, params, nParams > 16 ? 16 : nParams);
+    BYTE in[20];
+    // reply echoes report/index/feature/function; error reply uses 0xFF
+    int n = hidExchange(h, out, 20, in, sizeof(in), 600, 0x11, devIdx);
+    if (n < 4) return 0;
+    if (in[2] == 0xFF) return 0; // HID++ error
+    if (in[2] != featIdx || (in[3] & 0xF0) != (BYTE)(func << 4)) return 0;
+    int copy = n - 4; if (copy > replyCap) copy = replyCap;
+    if (reply && copy > 0) memcpy(reply, in + 4, copy);
+    return 1;
+}
+static int logiFeatureIndex(HANDLE h, BYTE devIdx, int feature) {
+    BYTE params[2] = {(BYTE)(feature >> 8), (BYTE)feature};
+    BYTE reply[16] = {0};
+    if (!logiRequest(h, devIdx, 0x00, 0, params, 2, reply, 16)) return -1;
+    return reply[0]; // 0 = feature not present
+}
+static int logiBattery(HANDLE h, BYTE devIdx, int *charging) {
+    static const int feats[3] = {0x1004, 0x1000, 0x1001};
+    for (int i = 0; i < 3; i++) {
+        int idx = logiFeatureIndex(h, devIdx, feats[i]);
+        if (idx <= 0) continue;
+        BYTE reply[16] = {0};
+        if (!logiRequest(h, devIdx, (BYTE)idx, 0, NULL, 0, reply, 16))
+            continue;
+        int pct = decodeLogiBattery(feats[i], reply, charging);
+        if (pct >= 0) return pct;
+    }
+    return -1;
+}
+static int logiName(HANDLE h, BYTE devIdx, WCHAR *out, int cap) {
+    int idx = logiFeatureIndex(h, devIdx, 0x0005);
+    if (idx <= 0) return 0;
+    BYTE reply[16] = {0};
+    if (!logiRequest(h, devIdx, (BYTE)idx, 0, NULL, 0, reply, 16)) return 0;
+    int len = reply[0];
+    if (len <= 0 || len > 60) return 0;
+    int o = 0;
+    for (int off = 0; off < len && o < cap - 1; off += 15) {
+        BYTE p = (BYTE)off;
+        if (!logiRequest(h, devIdx, (BYTE)idx, 1, &p, 1, reply, 16)) break;
+        for (int k = 0; k < 15 && off + k < len && o < cap - 1; k++)
+            out[o++] = reply[k] ? reply[k] : L' ';
+    }
+    out[o] = 0;
+    return o > 2;
+}
+static int logiDpiIndex(HANDLE h, BYTE devIdx) {
+    int idx = logiFeatureIndex(h, devIdx, 0x2201);
+    return idx > 0 ? idx : -1;
+}
+static int logiReadDpi(HANDLE h, BYTE devIdx, int featIdx) {
+    BYTE sensor = 0, reply[16] = {0};
+    if (!logiRequest(h, devIdx, (BYTE)featIdx, 2, &sensor, 1, reply, 16))
+        return 0;
+    return (reply[1] << 8) | reply[2];
+}
+static int logiWriteDpi(HANDLE h, BYTE devIdx, int featIdx, int dpi) {
+    BYTE params[3] = {0, (BYTE)(dpi >> 8), (BYTE)dpi};
+    BYTE reply[16] = {0};
+    if (!logiRequest(h, devIdx, (BYTE)featIdx, 3, params, 3, reply, 16))
+        return 0;
+    return logiReadDpi(h, devIdx, featIdx) == dpi; // verified by read-back
+}
+
+// open the vendor collection for a vid/pid with the wanted usage page
+static HANDLE openVendor(int vid, int pid, int page1, int page2,
+                         HMODULE *hidOut) {
+    *hidOut = LoadLibraryW(L"hid.dll");
+    if (!*hidOut) return INVALID_HANDLE_VALUE;
+    static const GUID HID_GUID =
+        {0x4D1E55B2,0xF16F,0x11CF,{0x88,0xCB,0x00,0x11,0x11,0x00,0x00,0x30}};
+    HDEVINFO set = SetupDiGetClassDevsW(&HID_GUID, NULL, NULL,
+                                        DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (set == INVALID_HANDLE_VALUE) { FreeLibrary(*hidOut); return INVALID_HANDLE_VALUE; }
+    SP_DEVICE_INTERFACE_DATA iface; iface.cbSize = sizeof(iface);
+    HANDLE found = INVALID_HANDLE_VALUE;
+    for (DWORD i = 0; SetupDiEnumDeviceInterfaces(set, NULL, &HID_GUID, i, &iface); i++) {
+        DWORD need = 0;
+        SetupDiGetDeviceInterfaceDetailW(set, &iface, NULL, 0, &need, NULL);
+        if (need == 0 || need > 8192) continue;
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W *detail =
+            (SP_DEVICE_INTERFACE_DETAIL_DATA_W *)malloc(need);
+        if (!detail) continue;
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (!SetupDiGetDeviceInterfaceDetailW(set, &iface, detail, need, NULL, NULL)) {
+            free(detail); continue;
+        }
+        int v = 0, p = 0;
+        int okPath = parseVidPid(detail->DevicePath, &v, &p) && v == vid && p == pid;
+        HANDLE h = INVALID_HANDLE_VALUE;
+        if (okPath)
+            h = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                            OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+        free(detail);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        HidCaps2 caps;
+        if (hidCaps2(*hidOut, h, &caps) &&
+            (caps.usagePage == page1 || caps.usagePage == page2)) {
+            found = h; break;
+        }
+        CloseHandle(h);
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    if (found == INVALID_HANDLE_VALUE) FreeLibrary(*hidOut);
+    return found;
+}
+static void logiMouseRead(Device *d) {
+    int pid = (int)wcstoul(d->pid, NULL, 16);
+    HMODULE hid = NULL;
+    HANDLE h = openVendor(0x046D, pid, 0xFF00, 0xFF43, &hid);
+    if (h == INVALID_HANDLE_VALUE) {
+        copyW(g_mouseStatus, 160,
+              tr(L"ما رد الماوس، حرّكه وأغلق G HUB ثم جرّب",
+                 L"Mouse did not answer; move it, close G HUB, retry"));
+        return;
+    }
+    int idx = logiDpiIndex(h, (BYTE)d->devIndex);
+    if (idx > 0) d->dpi = logiReadDpi(h, (BYTE)d->devIndex, idx);
+    CloseHandle(h); FreeLibrary(hid);
+    if (d->dpi > 0) {
+        if (d->controlState < 2) { d->controlState = 2; saveDeviceSettings(d); }
+        copyW(g_mouseStatus, 160,
+              tr(L"انقرأ DPI من الماوس نفسه (Logitech HID++)",
+                 L"DPI read from the mouse itself (Logitech HID++)"));
+    } else {
+        copyW(g_mouseStatus, 160,
+              tr(L"الماوس ما عرض ميزة DPI، يحتاج اختبار عتاد",
+                 L"Mouse did not expose DPI; needs hardware test"));
+    }
+}
+static void logiMouseWriteDpi(Device *d, int dpi) {
+    int pid = (int)wcstoul(d->pid, NULL, 16);
+    HMODULE hid = NULL;
+    HANDLE h = openVendor(0x046D, pid, 0xFF00, 0xFF43, &hid);
+    if (h == INVALID_HANDLE_VALUE) {
+        copyW(g_mouseStatus, 160,
+              tr(L"ما رد الماوس، حرّكه وأغلق G HUB ثم جرّب",
+                 L"Mouse did not answer; move it, close G HUB, retry"));
+        return;
+    }
+    int idx = logiDpiIndex(h, (BYTE)d->devIndex);
+    int ok = idx > 0 && logiWriteDpi(h, (BYTE)d->devIndex, idx, dpi);
+    if (idx > 0) d->dpi = logiReadDpi(h, (BYTE)d->devIndex, idx);
+    CloseHandle(h); FreeLibrary(hid);
+    if (ok) {
+        if (d->controlState < 3) { d->controlState = 3; saveDeviceSettings(d); }
+        copyW(g_mouseStatus, 160,
+              tr(L"تأكد DPI بإعادة القراءة من الماوس",
+                 L"DPI verified by reading back from the mouse"));
+    } else {
+        _snwprintf(g_mouseStatus, 160,
+                   tr(L"أُرسل DPI لكن إعادة القراءة أعطت %d، غير مؤكد",
+                      L"DPI sent but read-back gave %d, unverified"), d->dpi);
+    }
+    logEvent(g_mouseStatus);
+}
+
+static void addVendorDevice(Device *list, int *count, const WCHAR *name,
+                            const WCHAR *brand, int vid, int pid,
+                            int percent, int charging, int protocol,
+                            int devIndex, int controlState) {
+    int before = *count;
+    addDevice(list, count, name, percent, 1, 0, 2);
+    for (int j = 0; j < *count; j++) {
+        if (_wcsicmp(list[j].name, name) == 0) {
+            list[j].vid = vid;
+            _snwprintf(list[j].pid, 8, L"%04x", pid);
+            if (brand) copyW(list[j].brand, 40, brand);
+            list[j].type = 1;
+            list[j].protocol = protocol;
+            list[j].devIndex = devIndex;
+            list[j].percent = percent;
+            list[j].connected = 1;
+            if (charging >= 0) list[j].charging = charging;
+            if (controlState > list[j].controlState)
+                list[j].controlState = controlState;
+            break;
+        }
+    }
+    if (*count > before) g_diagVendor++;
+}
+
+static void scanVendorMice(Device *list, int *count) {
+    g_diagVendor = 0;
+    HMODULE hid = LoadLibraryW(L"hid.dll");
+    if (!hid) return;
+    static const GUID HID_GUID =
+        {0x4D1E55B2,0xF16F,0x11CF,{0x88,0xCB,0x00,0x11,0x11,0x00,0x00,0x30}};
+    HDEVINFO set = SetupDiGetClassDevsW(&HID_GUID, NULL, NULL,
+                                        DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (set == INVALID_HANDLE_VALUE) { FreeLibrary(hid); return; }
+    SP_DEVICE_INTERFACE_DATA iface; iface.cbSize = sizeof(iface);
+    static int seenVid[64], seenPid[64], seenIdx[64];
+    int nSeen = 0;
+    for (DWORD i = 0; SetupDiEnumDeviceInterfaces(set, NULL, &HID_GUID, i, &iface); i++) {
+        DWORD need = 0;
+        SetupDiGetDeviceInterfaceDetailW(set, &iface, NULL, 0, &need, NULL);
+        if (need == 0 || need > 8192) continue;
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W *detail =
+            (SP_DEVICE_INTERFACE_DETAIL_DATA_W *)malloc(need);
+        if (!detail) continue;
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        SP_DEVINFO_DATA dev; dev.cbSize = sizeof(dev);
+        if (!SetupDiGetDeviceInterfaceDetailW(set, &iface, detail, need, NULL, &dev)) {
+            free(detail); continue;
+        }
+        int vid = 0, pid = 0;
+        if (!parseVidPid(detail->DevicePath, &vid, &pid)) { free(detail); continue; }
+        const ModelInfo *mi = modelInfo(vid, pid);
+        int isLogi = vid == 0x046D;
+        int isSteel = vid == 0x1038 && mi && mi->protocol == PROTO_STEELSERIES;
+        int isCompx = (mi && mi->protocol == PROTO_COMPX) ||
+            ((vid == 0x3554 || vid == 0x373B || vid == 0x3710 ||
+              vid == 0x391D || vid == 0x379A) && pid != 0xFA09);
+        if (!isLogi && !isSteel && !isCompx) { free(detail); continue; }
+        HANDLE h = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                               OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+        WCHAR friendly[128] = L"";
+        getPropString(set, &dev, &KEY_FRIENDLY, friendly, 128);
+        free(detail);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        HidCaps2 caps;
+        if (!hidCaps2(hid, h, &caps)) { CloseHandle(h); continue; }
+
+        if (isLogi && (caps.usagePage == 0xFF00 || caps.usagePage == 0xFF43)) {
+            static const int receivers[] = {0xC52B,0xC532,0xC52F,0xC534,
+                0xC531,0xC539,0xC53A,0xC53D,0xC53F,0xC541,0xC545,0xC547,
+                0xC54D,0xC548,0xC54F,0};
+            int isReceiver = 0;
+            for (int r = 0; receivers[r]; r++) if (receivers[r] == pid) isReceiver = 1;
+            int slots[7], nSlots = 0;
+            if (isReceiver) { for (int s = 1; s <= 6; s++) slots[nSlots++] = s; }
+            else { slots[nSlots++] = 0xFF; for (int s = 1; s <= 6; s++) slots[nSlots++] = s; }
+            for (int s = 0; s < nSlots; s++) {
+                int devIdx = slots[s];
+                int dup = 0;
+                for (int j = 0; j < nSeen; j++)
+                    if (seenVid[j] == vid && seenPid[j] == pid && seenIdx[j] == devIdx) dup = 1;
+                if (dup) continue;
+                int charging = -1;
+                int pct = logiBattery(h, (BYTE)devIdx, &charging);
+                int dpiIdx = logiDpiIndex(h, (BYTE)devIdx);
+                if (pct < 0 && dpiIdx <= 0) continue;
+                if (nSeen < 64) {
+                    seenVid[nSeen] = vid; seenPid[nSeen] = pid;
+                    seenIdx[nSeen] = devIdx; nSeen++;
+                }
+                WCHAR name[128] = L"";
+                if (!logiName(h, (BYTE)devIdx, name, 128)) {
+                    if (mi) copyW(name, 128, mi->name);
+                    else if (meaningfulName(friendly)) copyW(name, 128, friendly);
+                    else copyW(name, 128, L"Logitech Mouse");
+                }
+                addVendorDevice(list, count, name, L"Logitech", vid, pid,
+                                pct, charging, PROTO_LOGITECH, devIdx,
+                                dpiIdx > 0 ? 1 : 0);
+            }
+        } else if (isSteel && caps.usagePage == 0xFFC0) {
+            int dup = 0;
+            for (int j = 0; j < nSeen; j++)
+                if (seenVid[j] == vid && seenPid[j] == pid) dup = 1;
+            if (!dup) {
+                static const BYTE cmds[2] = {0xD2, 0x92};
+                for (int c = 0; c < 2; c++) {
+                    BYTE out[65]; memset(out, 0, sizeof(out));
+                    out[1] = cmds[c];
+                    BYTE in[65];
+                    int n = hidExchange(h, out, 65, in, sizeof(in), 500,
+                                        cmds[c], -1);
+                    int charging = -1;
+                    int pct = n >= 2 ? decodeSteelBattery(in, n, &charging) : -1;
+                    if (pct >= 0) {
+                        if (nSeen < 64) {
+                            seenVid[nSeen] = vid; seenPid[nSeen] = pid;
+                            seenIdx[nSeen] = 0; nSeen++;
+                        }
+                        addVendorDevice(list, count, mi->name, mi->brand,
+                                        vid, pid, pct, charging,
+                                        PROTO_STEELSERIES, 0, 0);
+                        break;
+                    }
+                }
+            }
+        } else if (isCompx && caps.usagePage == 0xFF02 && caps.usage == 0x0002) {
+            int dup = 0;
+            for (int j = 0; j < nSeen; j++)
+                if (seenVid[j] == vid && seenPid[j] == pid) dup = 1;
+            if (!dup) {
+                BYTE out[17]; BYTE in[17];
+                memset(out, 0, sizeof(out));
+                out[0] = 0x08; out[1] = 0x03;
+                out[16] = compxChecksum(out, 17);
+                int n = hidExchange(h, out, 17, in, sizeof(in), 500, 0x08, 0x03);
+                int online = n >= 3 && in[2] == 1;
+                memset(out, 0, sizeof(out));
+                out[0] = 0x08; out[1] = 0x04;
+                out[16] = compxChecksum(out, 17);
+                n = hidExchange(h, out, 17, in, sizeof(in), 500, 0x08, 0x04);
+                int charging = -1;
+                int pct = decodeCompxBattery(in, n, &charging);
+                if (pct >= 0 && (online || pct > 0)) {
+                    if (nSeen < 64) {
+                        seenVid[nSeen] = vid; seenPid[nSeen] = pid;
+                        seenIdx[nSeen] = 0; nSeen++;
+                    }
+                    WCHAR name[128];
+                    if (mi) copyW(name, 128, mi->name);
+                    else if (meaningfulName(friendly)) copyW(name, 128, friendly);
+                    else {
+                        int th = 0; const WCHAR *b = brandFromVid(vid, &th);
+                        _snwprintf(name, 128, L"%s Mouse", b ? b : L"Compx");
+                    }
+                    addVendorDevice(list, count, name,
+                                    mi ? mi->brand : brandFromVid(vid, NULL),
+                                    vid, pid, pct, charging,
+                                    PROTO_COMPX, 0, 0);
+                }
+            }
+        }
+        CloseHandle(h);
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    FreeLibrary(hid);
+}
+
+
 static void scanHidAll(Device *list, int *count) {
     static const GUID HID_GUID =
         {0x4D1E55B2,0xF16F,0x11CF,{0x88,0xCB,0x00,0x11,0x11,0x00,0x00,0x30}};
@@ -1214,6 +1799,15 @@ static void scanHidAll(Device *list, int *count) {
         // skip anonymous vendor interfaces that would flood the list
         if (type == 0 && !brand && !hasName) continue;
         if (vid == 0x1532 && type == 1) continue; // Razer scan owns Razer mice
+        {
+            int owned = 0;
+            for (int j = 0; j < *count; j++) {
+                int ep = (int)wcstoul(list[j].pid, NULL, 16);
+                if (list[j].vid == vid && ep == pid && list[j].protocol != 0)
+                    owned = 1;
+            }
+            if (owned) continue; // vendor protocol scan owns this device
+        }
         // dedup: same physical device (normalized path) + same type
         WCHAR key[224];
         _snwprintf(key, 224, L"%s|%d", norm, type);
@@ -1223,7 +1817,9 @@ static void scanHidAll(Device *list, int *count) {
         if (dup) continue;
         if (nSeen < 96) copyW(seenKey[nSeen++], 224, key);
         WCHAR disp[128];
-        if (meaningfulName(product)) copyW(disp, 128, product);
+        const ModelInfo *mi2 = modelInfo(vid, pid);
+        if (mi2) copyW(disp, 128, mi2->name);
+        else if (meaningfulName(product)) copyW(disp, 128, product);
         else if (meaningfulName(friendly)) copyW(disp, 128, friendly);
         else {
             const WCHAR *kind = type == 1 ? tr(L"ماوس", L"Mouse")
@@ -1248,7 +1844,8 @@ static void scanHidAll(Device *list, int *count) {
             Device *d = &list[*count - 1];
             d->vid = vid;
             _snwprintf(d->pid, 8, L"%04x", pid);
-            if (brand) copyW(d->brand, 40, brand);
+            if (mi2) copyW(d->brand, 40, mi2->brand);
+            else if (brand) copyW(d->brand, 40, brand);
             if (type) d->type = type;
             g_diagHid++;
         }
@@ -1265,6 +1862,7 @@ static void scanAll(Device *fresh, int *n) {
     scanBle(fresh, n);
     scanXinput(fresh, n);
     scanRazer(fresh, n);
+    scanVendorMice(fresh, n);
     scanHidAll(fresh, n);
 }
 static void mergeFresh(Device *fresh, int n) {
@@ -2049,7 +2647,7 @@ static void paintSettings(HDC mem, RECT rc, int pad) {
             addZone(tab, ZA_DEVTAB, i);
         }
         y += S(60);
-        if (g_devTab == 0 && d->pid[0]) {
+        if (g_devTab == 0 && (d->protocol == 1 || d->protocol == 2)) {
             RECT ctl = {pad, y, rc.right - pad, y + S(60)};
             fillRound(mem, ctl, S(12), accentColor());
             drawText(mem,
@@ -2472,8 +3070,8 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
                 d ? d->displayName : tr(L"تحكم الماوس", L"Mouse control"));
     if (!d) {
         drawRow(mem, rc, pad, S(78),
-                tr(L"وصّل ماوس Razer مدعوم عشان يظهر هنا",
-                   L"Connect a supported Razer mouse"),
+                tr(L"وصّل ماوس Razer أو Logitech مدعوم عشان يظهر هنا",
+                   L"Connect a supported Razer or Logitech mouse"),
                 NULL, ZA_NONE, 0);
         return;
     }
@@ -2537,6 +3135,19 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
                 tr(L"تعديل قيمة المرحلة المختارة", L"Edit selected stage"),
                 sv, ZA_STAGE_MINUS, ZA_STAGE_PLUS);
     y += S(64);
+    if (d->protocol == 2) {
+        drawRow(mem, rc, pad, y,
+                tr(L"Logitech HID++: تحكم DPI فقط حاليًا",
+                   L"Logitech HID++: DPI control only for now"),
+                tr(L"أغلق G HUB قبل التعديل، وكل تغيير يُؤكد بإعادة القراءة",
+                   L"Close G HUB first; writes are verified by read-back"),
+                ZA_NONE, 0);
+        y += S(70);
+        RECT st2 = {pad, y, rc.right - pad, y + S(34)};
+        drawText(mem, g_mouseStatus, st2, accentColor(), 13, 0,
+                 (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_VCENTER);
+        return;
+    }
     // polling segmented
     RECT card2 = {pad, y, rc.right - pad, y + S(104)};
     fillRound(mem, card2, S(16), RGB(29, 31, 36));
@@ -2967,13 +3578,14 @@ static const WCHAR *connectionText(Device *d) {
             return tr(L"USB سلكي (HID)", L"USB wired (HID)");
         return tr(L"مستقبل لاسلكي 2.4GHz", L"2.4GHz wireless receiver");
     }
+    if (d->protocol >= 2) return tr(L"مستقبل لاسلكي 2.4GHz", L"2.4GHz wireless receiver");
     if (d->source == 1) return tr(L"بلوتوث منخفض الطاقة BLE", L"Bluetooth LE");
     if (d->source == 2) return tr(L"لاسلكي Xbox", L"Xbox wireless");
     if (d->source == 4) return tr(L"USB / مستقبل 2.4GHz", L"USB / 2.4GHz receiver");
     return tr(L"بلوتوث", L"Bluetooth");
 }
 static const WCHAR *capabilityText(Device *d) {
-    if (d->vid == 0x1532) {
+    if (d->protocol == 1 || d->protocol == 2) {
         if (d->controlState >= 3)
             return tr(L"التحكم: مؤكد بالكتابة وإعادة القراءة",
                       L"Control: write-verified");
@@ -2983,6 +3595,9 @@ static const WCHAR *capabilityText(Device *d) {
         return tr(L"التحكم: مكتشف، لم يُختبر بعد",
                   L"Control: detected, untested");
     }
+    if (d->protocol == 3 || d->protocol == 4)
+        return tr(L"بطارية مقروءة ببروتوكول الشركة، يحتاج تأكيد عتاد، لا تحكم",
+                  L"Battery via vendor protocol, needs hardware confirm, no control");
     if (d->percent >= 0)
         return tr(L"بطارية مقروءة، لا تحكم", L"Battery read, no control");
     return tr(L"متصل فقط، البطارية غير معروضة لويندوز",

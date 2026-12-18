@@ -42,3 +42,15 @@ WATTLY غير تابع ولا معتمد من Razer أو Logitech أو Microsoft
 - **بطارية عامة:** أي جهاز بلوتوث يعرض بطاريته لويندوز (سماعات وكيبوردات وماوسات)، وأجهزة BLE بخدمة Battery Service، ويدات Xbox عبر XInput (نسبة تقريبية).
 - **تعرّف فقط حاليًا:** Logitech وSteelSeries وCorsair وHyperX وASUS ROG وMSI وGlorious وFinalmouse وPulsar وLamzu وNinjutso وEndgame Gear وZowie/BenQ وCooler Master وRoccat/Turtle Beach وKeychron وAttack Shark وAULA وAjazz وDarmoshark وVXE وATK وVGN وZaopin وMCHOSE وDelux وFantech وRedragon وHavit وRapoo وDareu وMachenike وGameSir و8BitDo وPlayStation وNintendo وغيرها — تظهر بالاسم والشركة والنوع وحالة الاتصال عبر USB/المستقبل، وقراءة بطاريتها عبر مستقبل 2.4GHz تحتاج بروتوكول كل شركة وتُضاف دفعات موثقة ومختبرة، لا ادعاءات.
 - مستقبلات صينية مشتركة (Ajazz / Akko / Attack Shark / AULA / MCHOSE / VXE...) قد تظهر باسم عائلة المستقبل لأن عدة شركات تتشارك نفس الشريحة.
+
+## دعم الماوسات
+| الشركة | البطارية | التحكم | الحالة |
+|---|---|---|---|
+| Razer | بروتوكول HID | DPI واستجابة وطاقة | القراءة مؤكدة على جهاز حقيقي، الكتابة تُؤكد بإعادة القراءة |
+| Logitech | HID++ 2.0 ‏(0x1004/0x1000/0x1001) | DPI ‏(0x2201) بإعادة قراءة | يحتاج اختبار عتاد |
+| SteelSeries Aerox/Prime | استعلام 0xD2/0x92 | لا | يحتاج اختبار عتاد |
+| Pulsar / VXE / ATK / LAMZU / VGN / Redragon / Zaopin / DAREU / Corsair Sabre v2 | عائلة Compx ‏17 بايت | لا | يحتاج اختبار عتاد |
+| HyperX / Glorious / Attack Shark / Ajazz / Darmoshark / Ninjutso / ASUS ROG وغيرها | تعرّف بالاسم والموديل، والنسبة إذا عرضها ويندوز/البلوتوث | لا | متصل فقط ما لم تُعرض النسبة |
+| أي ماوس HID آخر | يظهر كمتصل باسمه | لا | — |
+
+لا يُكتب أي إعداد لجهاز مجهول، وكل كتابة تُؤكد بإعادة القراءة من الماوس نفسه.
