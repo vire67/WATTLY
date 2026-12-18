@@ -206,7 +206,7 @@ static const BrandVid BRAND_VIDS[] = {
     {0x045E, L"Xbox / Microsoft", 4}, {0x054C, L"PlayStation / Sony", 0},
     {0x057E, L"Nintendo", 4}, {0x05AC, L"Apple", 0},
     {0x373B, L"ATK / VXE", 1}, {0x260D, L"Dareu", 1},
-    {0x3151, L"Ajazz / Akko / Attack Shark", 0},
+    {0x3151, L"MonsGeek / Akko / Ajazz", 0},
     {0x320F, L"AULA / MCHOSE / VGN", 2},
     {0x3554, L"VXE / Ajazz / MCHOSE", 0},
     {0x248A, L"Ajazz", 1}, {0x249A, L"Ajazz", 1},
@@ -1215,6 +1215,14 @@ static int decodeCompxBattery(const BYTE *r, int n, int *charging) {
     if (charging) *charging = r[3] ? 1 : 0;
     return r[2];
 }
+// Endgame Gear XM2w 4K: 64-byte feature report A1 B4 on usage FF01:02,
+// reply status byte1 (01 ok, 03 busy), percent at byte16 (documented by
+// the MIT XM2w companion project; facts only, own implementation).
+static int decodeEndgameBattery(const BYTE *r, int n) {
+    if (n < 17 || r[0] != 0xA1 || r[1] != 0x01) return -1;
+    if (r[16] > 100) return -1;
+    return r[16];
+}
 static int decodeLogiBattery(int feature, const BYTE *p, int *charging) {
     // p = reply parameters after report id/index/feature/function
     if (feature == 0x1004) { // unified: level, next, status
@@ -1242,7 +1250,7 @@ static int decodeLogiBattery(int feature, const BYTE *p, int *charging) {
 typedef struct { int vid, pid; const WCHAR *name; const WCHAR *brand;
                  int protocol; } ModelInfo;
 enum { PROTO_NONE = 0, PROTO_RAZER = 1, PROTO_LOGITECH = 2,
-       PROTO_STEELSERIES = 3, PROTO_COMPX = 4 };
+       PROTO_STEELSERIES = 3, PROTO_COMPX = 4, PROTO_ENDGAME = 5 };
 static const ModelInfo MODELS[] = {
     // SteelSeries Aerox / Prime / Rival wireless (battery query)
     {0x1038,0x1838,L"SteelSeries Aerox 3 Wireless",L"SteelSeries",3},
@@ -1336,6 +1344,11 @@ static const ModelInfo MODELS[] = {
     {0x1915,0xAE1C,L"Ninjutso Sora V2",L"Ninjutso",0},
     {0x36A7,0xA887,L"WLmouse Beast X",L"WLmouse",0},
     {0x3367,0x1961,L"Endgame Gear XM2we",L"Endgame Gear",0},
+    {0x3367,0x1970,L"Endgame Gear XM2w 4K",L"Endgame Gear",5},
+    {0x3367,0x1982,L"Endgame Gear XM2w 4K",L"Endgame Gear",5},
+    {0x3151,0x5030,L"MonsGeek M1 V5 HE",L"MonsGeek",0},
+    {0x3151,0x503A,L"MonsGeek M1 V5 HE",L"MonsGeek",0},
+    {0x3151,0x5038,L"MonsGeek / Akko Keyboard",L"MonsGeek",0},
     {0x361D,0x0100,L"Finalmouse UltralightX",L"Finalmouse",0},
     {0x3434,0xD048,L"Keychron M5",L"Keychron",0},
     {0x2516,0x01B7,L"Cooler Master MM712",L"Cooler Master",0},
@@ -1627,7 +1640,8 @@ static void scanVendorMice(Device *list, int *count) {
         int isCompx = (mi && mi->protocol == PROTO_COMPX) ||
             ((vid == 0x3554 || vid == 0x373B || vid == 0x3710 ||
               vid == 0x391D || vid == 0x379A) && pid != 0xFA09);
-        if (!isLogi && !isSteel && !isCompx) { free(detail); continue; }
+        int isEndgame = vid == 0x3367 && mi && mi->protocol == PROTO_ENDGAME;
+        if (!isLogi && !isSteel && !isCompx && !isEndgame) { free(detail); continue; }
         HANDLE h = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                                OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
@@ -1732,6 +1746,40 @@ static void scanVendorMice(Device *list, int *count) {
                                     PROTO_COMPX, 0, 0);
                 }
             }
+        } else if (isEndgame && caps.usagePage == 0xFF01 && caps.usage == 0x0002) {
+            int dup = 0;
+            for (int j = 0; j < nSeen; j++)
+                if (seenVid[j] == vid && seenPid[j] == pid) dup = 1;
+            if (!dup) {
+                PFN_HidFeature setF = (PFN_HidFeature)GetProcAddress(hid, "HidD_SetFeature");
+                PFN_HidFeature getF = (PFN_HidFeature)GetProcAddress(hid, "HidD_GetFeature");
+                int pct = -1;
+                if (setF && getF) {
+                    for (int attempt = 0; attempt < 3 && pct < 0; attempt++) {
+                        BYTE buf[64]; memset(buf, 0, sizeof(buf));
+                        buf[0] = 0xA1; buf[1] = 0xB4;
+                        if (!setF(h, buf, sizeof(buf))) break;
+                        Sleep(350);
+                        memset(buf, 0, sizeof(buf)); buf[0] = 0xA1;
+                        if (!getF(h, buf, sizeof(buf))) break;
+                        if (buf[1] == 0x03) continue; // busy: retry
+                        pct = decodeEndgameBattery(buf, sizeof(buf));
+                    }
+                }
+                if (nSeen < 64) {
+                    seenVid[nSeen] = vid; seenPid[nSeen] = pid;
+                    seenIdx[nSeen] = 0; nSeen++;
+                }
+                WCHAR name[128];
+                if (meaningfulName(friendly) && containsI(friendly, L"XM2"))
+                    copyW(name, 128, friendly);
+                else copyW(name, 128, mi->name);
+                // wired (1982) reports no usable percent while charging:
+                // list connected/charging, never invent a number
+                addVendorDevice(list, count, name, mi->brand, vid, pid,
+                                pct, pid == 0x1982 ? 1 : -1,
+                                PROTO_ENDGAME, 0, 0);
+            }
         }
         CloseHandle(h);
     }
@@ -1818,8 +1866,8 @@ static void scanHidAll(Device *list, int *count) {
         if (nSeen < 96) copyW(seenKey[nSeen++], 224, key);
         WCHAR disp[128];
         const ModelInfo *mi2 = modelInfo(vid, pid);
-        if (mi2) copyW(disp, 128, mi2->name);
-        else if (meaningfulName(product)) copyW(disp, 128, product);
+        if (meaningfulName(product)) copyW(disp, 128, product);
+        else if (mi2) copyW(disp, 128, mi2->name);
         else if (meaningfulName(friendly)) copyW(disp, 128, friendly);
         else {
             const WCHAR *kind = type == 1 ? tr(L"ماوس", L"Mouse")
