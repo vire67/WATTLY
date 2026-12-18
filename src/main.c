@@ -1,4 +1,4 @@
-// WATTLY - Wireless Battery Monitor
+// NAQRA - Wireless Battery Monitor
 // Native Win32, single EXE, no runtime, no installer.
 // Shows battery % of wireless devices in the Windows tray + a small window.
 // Sources: Windows PnP Bluetooth battery property (HFP headsets etc.),
@@ -94,8 +94,8 @@ static int g_wizStep = 0;
 static HWND g_overlay = NULL;
 static DWORD g_startTick = 0;
 static COLORREF accentColor(void) {
-    static const COLORREF a[4] = {RGB(94, 234, 180), RGB(140,190,255),
-                                  RGB(190,160,255), RGB(255,205,120)};
+    static const COLORREF a[4] = {RGB(255, 122, 89), RGB(255, 183, 94),
+                                  RGB(183, 148, 255), RGB(94, 220, 205)};
     return a[g_theme & 3];
 }
 // physics animation: spring-damper per value, 60fps timer
@@ -2051,6 +2051,12 @@ static void scanAll(Device *fresh, int *n) {
     scanRazer(fresh, n);
     scanVendorMice(fresh, n);
     scanHidAll(fresh, n);
+    // NAQRA is mouse-only: other discovery stays in code but never
+    // reaches the UI, counts, alerts, overlay, or history.
+    int w = 0;
+    for (int i = 0; i < *n; i++)
+        if (fresh[i].type == 1) fresh[w++] = fresh[i];
+    *n = w;
 }
 static void mergeFresh(Device *fresh, int n) {
     // keep low-battery notification state; reset when charged above threshold
@@ -2196,7 +2202,7 @@ static void updateTray(void) {
     }
     g_nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
     if (g_count == 0) {
-        copyW(g_nid.szTip, 128, tr(L"بطارية الأجهزة: لا أجهزة ظاهرة", L"Device battery: none found"));
+        copyW(g_nid.szTip, 128, tr(L"بطارية الماوس: لا ماوس ظاهر", L"Mouse battery: none found"));
     } else {
         WCHAR tip[128] = L""; size_t used = 0;
         for (int i = 0; i < g_count && used < 100; i++) {
@@ -2283,7 +2289,7 @@ static int autostartEnabled(void) {
     if (RegOpenKeyExW(HKEY_CURRENT_USER,
         L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &k) != ERROR_SUCCESS)
         return 0;
-    int ok = RegQueryValueExW(k, L"WATTLY", NULL, NULL, NULL, NULL) == ERROR_SUCCESS ||
+    int ok = RegQueryValueExW(k, L"NAQRA", NULL, NULL, NULL, NULL) == ERROR_SUCCESS ||
              RegQueryValueExW(k, L"WirelessBatteryMonitor", NULL, NULL, NULL, NULL) == ERROR_SUCCESS;
     RegCloseKey(k);
     return ok;
@@ -2297,10 +2303,10 @@ static void setAutostart(int on) {
         WCHAR path[MAX_PATH], cmd[MAX_PATH + 16];
         GetModuleFileNameW(NULL, path, MAX_PATH);
         _snwprintf(cmd, MAX_PATH + 16, L"\"%s\" /tray", path);
-        RegSetValueExW(k, L"WATTLY", 0, REG_SZ,
+        RegSetValueExW(k, L"NAQRA", 0, REG_SZ,
                        (BYTE *)cmd, (DWORD)((wcslen(cmd) + 1) * sizeof(WCHAR)));
     } else {
-        RegDeleteValueW(k, L"WATTLY");
+        RegDeleteValueW(k, L"NAQRA");
         RegDeleteValueW(k, L"WirelessBatteryMonitor");
     }
     RegCloseKey(k);
@@ -2368,7 +2374,7 @@ static void writeDiagnostic(void) {
     WriteFile(f, &bom, 2, &wr, NULL);
     WCHAR buf[512];
     _snwprintf(buf, 512,
-        L"WATTLY — تقرير تشخيص\r\n"
+        L"NAQRA — تقرير تشخيص\r\n"
         L"أجهزة من بلوتوث (PnP): %d\r\nأجهزة BLE: %d\r\nيد تحكم Xbox: %d\r\n"
         L"أجهزة HID متصلة: %d\r\n\r\n",
         g_diagPnp, g_diagBle, g_diagXinput, g_diagHid);
@@ -2402,7 +2408,7 @@ static HFONT makeFont(int size, int bold) {
 static void fillRound(HDC dc, RECT r, int rad, COLORREF col) {
     HBRUSH br = CreateSolidBrush(col);
     HPEN pen = CreatePen(PS_SOLID, 1,
-                         col == RGB(29, 31, 36) ? RGB(54, 61, 76) : col);
+                         col == RGB(41, 35, 53) ? RGB(54, 61, 76) : col);
     HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
     RoundRect(dc, r.left, r.top, r.right, r.bottom, rad, rad);
     SelectObject(dc, ob); SelectObject(dc, op);
@@ -2489,7 +2495,7 @@ static DWORD WINAPI updateThread(LPVOID unused) {
     _snwprintf(url, 256,
                L"https://api.github.com/repos/%s/releases/latest",
                WATTLY_REPO);
-    HINTERNET net = InternetOpenW(L"WATTLY", INTERNET_OPEN_TYPE_PRECONFIG,
+    HINTERNET net = InternetOpenW(L"NAQRA", INTERNET_OPEN_TYPE_PRECONFIG,
                                   NULL, NULL, 0);
     char *buf = NULL;
     if (net) {
@@ -2562,9 +2568,9 @@ static DWORD WINAPI downloadThread(LPVOID unused) {
     (void)unused;
     WCHAR tmp[MAX_PATH], dest[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
-    _snwprintf(dest, MAX_PATH, L"%sWATTLY-new.exe", tmp);
+    _snwprintf(dest, MAX_PATH, L"%sNAQRA-new.exe", tmp);
     int ok = 0;
-    HINTERNET net = InternetOpenW(L"WATTLY", INTERNET_OPEN_TYPE_PRECONFIG,
+    HINTERNET net = InternetOpenW(L"NAQRA", INTERNET_OPEN_TYPE_PRECONFIG,
                                   NULL, NULL, 0);
     if (net) {
         HINTERNET req = InternetOpenUrlW(net, g_updateUrl, NULL, -1,
@@ -2588,8 +2594,8 @@ static DWORD WINAPI downloadThread(LPVOID unused) {
     }
     if (ok) {
         copyW(g_updateStatus, 128,
-              tr(L"تحمّل التحديث - أعد تشغيل WATTLY",
-                 L"Update downloaded - restart WATTLY"));
+              tr(L"تحمّل التحديث - أعد تشغيل نقرة",
+                 L"Update downloaded - restart NAQRA"));
         ShellExecuteW(NULL, L"open", dest, NULL, NULL, SW_SHOWNORMAL);
     } else
         copyW(g_updateStatus, 128,
@@ -2607,28 +2613,28 @@ static void checkUpdate(void) {
 }
 static void showAbout(HWND hwnd) {
     MessageBoxW(hwnd,
-        tr(L"WATTLY - إدارة أجهزة لاسلكية\n"
+        tr(L"NAQRA - إدارة أجهزة لاسلكية\n"
            L"النسخة " WATTLY_VERSION L"\n\n"
            L"بُني هذا البرنامج بالكامل بواسطة الذكاء الاصطناعي.\n\n"
            L"إخلاء مسؤولية: يُقدَّم البرنامج كما هو دون أي ضمان من أي نوع. "
            L"استخدامك له على مسؤوليتك الخاصة، ولا يتحمل المطوّر أي مسؤولية "
            L"عن أي ضرر أو فقدان بيانات أو مشاكل في الأجهزة قد تنتج عن "
            L"استخدامه، بما في ذلك كتابة إعدادات على ذاكرة الأجهزة.\n\n"
-           L"WATTLY غير تابع ولا معتمد من Razer أو Logitech أو Microsoft "
+           L"نقرة غير تابعة ولا معتمد من Razer أو Logitech أو Microsoft "
            L"أو أي شركة أخرى، وجميع الأسماء التجارية ملك لأصحابها.\n\n"
            L"الترخيص: MIT - بياناتك محلية، بدون حساب وبدون تتبع.",
-           L"WATTLY - Wireless device management\n"
+           L"NAQRA - Mouse battery and control\n"
            L"Version " WATTLY_VERSION L"\n\n"
            L"This program was built entirely with artificial intelligence.\n\n"
            L"Disclaimer: provided as-is without warranty of any kind. "
            L"Use at your own risk; the developer accepts no liability for "
            L"any damage, data loss, or device issues arising from its use, "
            L"including writing settings to device memory.\n\n"
-           L"WATTLY is not affiliated with or endorsed by Razer, Logitech, "
+           L"NAQRA is not affiliated with or endorsed by Razer, Logitech, "
            L"Microsoft, or any other company. All trademarks belong to "
            L"their owners.\n\n"
            L"License: MIT - local data, no account, no tracking."),
-        L"WATTLY", MB_OK | MB_ICONINFORMATION);
+        L"NAQRA", MB_OK | MB_ICONINFORMATION);
 }
 
 // ---------- settings UI ----------
@@ -2690,7 +2696,7 @@ static void drawGroup(HDC mem, RECT rc, int pad, int y, const WCHAR *label) {
     RECT lr = {rc.left + pad + S(4), y, rc.right - pad - S(4), y + S(28)};
     drawText(mem, label, lr, accentColor(), 12, 1, al | DT_VCENTER);
     int ly = y + S(14);
-    HPEN pen = CreatePen(PS_SOLID, 1, RGB(46, 51, 62));
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(58, 49, 73));
     HGDIOBJ op = SelectObject(mem, pen);
     if (g_langAr) { MoveToEx(mem, rc.left + pad + S(4), ly, NULL); LineTo(mem, rc.right - pad - S(150), ly); }
     else { MoveToEx(mem, rc.left + pad + S(150), ly, NULL); LineTo(mem, rc.right - pad - S(4), ly); }
@@ -2699,21 +2705,21 @@ static void drawGroup(HDC mem, RECT rc, int pad, int y, const WCHAR *label) {
 static void drawRowDesc(HDC mem, RECT rc, int pad, int y, const WCHAR *label,
                         const WCHAR *desc, const WCHAR *value, int action, int idx) {
     RECT card = {rc.left + pad, y, rc.right - pad, y + S(48)};
-    fillRound(mem, card, S(14), RGB(29, 31, 36));
+    fillRound(mem, card, S(14), RGB(41, 35, 53));
     UINT la = g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT;
     int vw = value ? S(118) : S(16);
     RECT lr = g_langAr ? (RECT){rc.left + pad + vw, y + S(4), rc.right - pad - S(18), y + S(25)}
                        : (RECT){rc.left + pad + S(18), y + S(4), rc.right - pad - vw, y + S(25)};
     RECT dr = lr; dr.top = y + S(24); dr.bottom = y + S(44);
     drawText(mem, label, lr, RGB(240, 240, 240), 13, 1, la | DT_VCENTER);
-    if (desc) drawText(mem, desc, dr, RGB(168, 175, 188), 11, 0, la | DT_VCENTER);
+    if (desc) drawText(mem, desc, dr, RGB(190, 179, 201), 11, 0, la | DT_VCENTER);
     if (value) {
         int isOn = wcscmp(value, tr(L"مفعّل", L"On")) == 0;
         int isOff = wcscmp(value, tr(L"مطفأ", L"Off")) == 0;
         if (isOn || isOff) {
             RECT sw = g_langAr ? (RECT){rc.left + pad + S(18), y + S(12), rc.left + pad + S(66), y + S(36)}
                                : (RECT){rc.right - pad - S(66), y + S(12), rc.right - pad - S(18), y + S(36)};
-            fillRound(mem, sw, S(12), isOn ? RGB(34, 197, 140) : RGB(70, 76, 88));
+            fillRound(mem, sw, S(12), isOn ? RGB(255, 122, 89) : RGB(70, 76, 88));
             int kx = isOn ? sw.right - S(24) : sw.left + S(4);
             if (g_langAr) kx = isOn ? sw.left + S(4) : sw.right - S(24);
             RECT knob = {kx, y + S(16), kx + S(20), y + S(32)};
@@ -2721,7 +2727,7 @@ static void drawRowDesc(HDC mem, RECT rc, int pad, int y, const WCHAR *label,
         } else {
         RECT pill = g_langAr ? (RECT){rc.left + pad + S(12), y + S(9), rc.left + pad + S(106), y + S(39)}
                              : (RECT){rc.right - pad - S(106), y + S(9), rc.right - pad - S(12), y + S(39)};
-        fillRound(mem, pill, S(15), RGB(42, 47, 58));
+        fillRound(mem, pill, S(15), RGB(54, 46, 69));
         drawText(mem, value, pill, accentColor(), 12, 1,
                  DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
         }
@@ -2731,7 +2737,7 @@ static void drawRowDesc(HDC mem, RECT rc, int pad, int y, const WCHAR *label,
 static void drawRow(HDC mem, RECT rc, int pad, int y, const WCHAR *label,
                     const WCHAR *value, int action, int idx) {
     RECT card = {rc.left + pad, y, rc.right - pad, y + S(48)};
-    fillRound(mem, card, S(14), RGB(29, 31, 36));
+    fillRound(mem, card, S(14), RGB(41, 35, 53));
     UINT la = g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT;
     RECT lr = g_langAr ? (RECT){rc.left + pad + S(150), y, rc.right - pad - S(18), y + S(48)}
                        : (RECT){rc.left + pad + S(18), y, rc.right - pad - S(150), y + S(48)};
@@ -2741,7 +2747,7 @@ static void drawRow(HDC mem, RECT rc, int pad, int y, const WCHAR *label,
         if ((int)wcslen(value) > 14) pw = S(300);
         RECT pill = g_langAr ? (RECT){rc.left + pad + S(12), y + S(9), rc.left + pad + S(12) + pw, y + S(39)}
                              : (RECT){rc.right - pad - S(12) - pw, y + S(9), rc.right - pad - S(12), y + S(39)};
-        fillRound(mem, pill, S(15), RGB(42, 47, 58));
+        fillRound(mem, pill, S(15), RGB(54, 46, 69));
         drawText(mem, value, pill, accentColor(), 12, 1,
                  DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
     }
@@ -2750,7 +2756,7 @@ static void drawRow(HDC mem, RECT rc, int pad, int y, const WCHAR *label,
 static void drawStepRow(HDC mem, RECT rc, int pad, int y, const WCHAR *label,
                         const WCHAR *value, int minusA, int plusA) {
     RECT card = {rc.left + pad, y, rc.right - pad, y + S(48)};
-    fillRound(mem, card, S(14), RGB(29, 31, 36));
+    fillRound(mem, card, S(14), RGB(41, 35, 53));
     UINT la = g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT;
     RECT lr = {rc.left + pad + S(18), y, rc.right - pad - S(18), y + S(48)};
     drawText(mem, label, lr, RGB(240, 240, 240), 13, 0, la | DT_VCENTER);
@@ -2766,8 +2772,8 @@ static void drawStepRow(HDC mem, RECT rc, int pad, int y, const WCHAR *label,
         vr = (RECT){plus.left - S(86), y, plus.left, y + S(48)};
         minus = (RECT){vr.left - bw, y + S(6), vr.left, y + S(42)};
     }
-    fillRound(mem, minus, S(8), RGB(46, 51, 62));
-    fillRound(mem, plus, S(8), RGB(46, 51, 62));
+    fillRound(mem, minus, S(8), RGB(58, 49, 73));
+    fillRound(mem, plus, S(8), RGB(58, 49, 73));
     drawText(mem, L"-", minus, RGB(255, 255, 255), 16, 1,
              DT_CENTER | DT_VCENTER);
     drawText(mem, L"+", plus, RGB(255, 255, 255), 16, 1,
@@ -2788,7 +2794,7 @@ static void paintSettings(HDC mem, RECT rc, int pad) {
     RECT back = g_langAr ? (RECT){rc.right - pad - S(86), S(14),
                                   rc.right - pad, S(50)}
                          : (RECT){pad, S(14), pad + S(86), S(50)};
-    fillRound(mem, back, S(8), RGB(42, 47, 58));
+    fillRound(mem, back, S(8), RGB(54, 46, 69));
     drawText(mem, tr(L"رجوع", L"Back"), back, RGB(240, 240, 240), 13, 1,
              DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
     addZone(back, ZA_BACK, 0);
@@ -2803,7 +2809,7 @@ static void paintSettings(HDC mem, RECT rc, int pad) {
         Device *d = &g_dev[g_sel];
         // hero: big product image, name, connection, battery ring
         RECT hero = {pad, y, rc.right - pad, y + S(132)};
-        fillRound(mem, hero, S(16), RGB(29, 31, 36));
+        fillRound(mem, hero, S(16), RGB(41, 35, 53));
         drawShapeBig(mem, g_langAr ? hero.right - S(76) : hero.left + S(76),
                      y + S(66), effType(d));
         drawRing(mem, g_langAr ? hero.left + S(64) : hero.right - S(64),
@@ -2823,7 +2829,7 @@ static void paintSettings(HDC mem, RECT rc, int pad) {
                    d->connected == 0 ? tr(L"غير متصل", L"Disconnected")
                    : d->charging == 1 ? tr(L"يشحن", L"Charging")
                                       : tr(L"متصل", L"Connected"));
-        drawText(mem, hmeta, hmr, RGB(168, 175, 188), 13, 0,
+        drawText(mem, hmeta, hmr, RGB(190, 179, 201), 13, 0,
                  halign | DT_VCENTER);
         y += S(148);
         // tabs: Control / Settings / Technical (official apps pattern)
@@ -2840,7 +2846,7 @@ static void paintSettings(HDC mem, RECT rc, int pad) {
             RECT tab = {x, y, x + tabW, y + S(44)};
             int active = g_devTab == i;
             fillRound(mem, tab, S(10),
-                      active ? accentColor() : RGB(29, 31, 36));
+                      active ? accentColor() : RGB(41, 35, 53));
             drawText(mem, g_langAr ? tabsAr[i] : tabsEn[i], tab,
                      active ? RGB(0, 0, 0) : RGB(220, 220, 220), 14, active,
                      DT_CENTER | DT_VCENTER |
@@ -2912,15 +2918,15 @@ static void paintSettings(HDC mem, RECT rc, int pad) {
             }
         } else if (g_devTab == 0) {
             drawRow(mem, rc, pad, y,
-                    tr(L"هذا الجهاز يعرض البطارية فقط",
-                       L"This device reports battery only"),
+                    tr(L"هذا الماوس يعرض البطارية فقط",
+                       L"This mouse reports battery only"),
                     NULL, ZA_NONE, 0);
             y += S(56);
         }
         if (g_devTab == 1) {
         // name row: edit control sits on top, save button beside it
         RECT card = {rc.left + pad, y, rc.right - pad, y + S(48)};
-        fillRound(mem, card, S(10), RGB(29, 31, 36));
+        fillRound(mem, card, S(10), RGB(41, 35, 53));
         RECT save = g_langAr ? (RECT){pad + S(10), y + S(6), pad + S(86),
                                       y + S(42)}
                              : (RECT){rc.right - pad - S(86), y + S(6),
@@ -2932,7 +2938,7 @@ static void paintSettings(HDC mem, RECT rc, int pad) {
         y += S(56);
         _snwprintf(val, 96, L"%s%s", shapeName(effType(d)),
                    d->shapeOverride < 0 ? tr(L" (تلقائي)", L" (auto)") : L"");
-        drawRow(mem, rc, pad, y, tr(L"شكل الجهاز", L"Device shape"), val,
+        drawRow(mem, rc, pad, y, tr(L"شكل الماوس", L"Mouse shape"), val,
                 ZA_SHAPE, 0);
         // shape preview in its color
         if (effType(d) != 0)
@@ -2953,17 +2959,17 @@ static void paintSettings(HDC mem, RECT rc, int pad) {
         else
             _snwprintf(val, 96, L"%d%%", d->threshold);
         drawStepRow(mem, rc, pad, y,
-                    tr(L"حد تنبيه هذا الجهاز", L"This device alert level"),
+                    tr(L"حد تنبيه هذا الماوس", L"This mouse alert level"),
                     val, ZA_DEV_THRESH_MINUS, ZA_DEV_THRESH_PLUS);
         y += S(56);
-        drawRow(mem, rc, pad, y, tr(L"تنبيهات هذا الجهاز", L"Device alerts"),
+        drawRow(mem, rc, pad, y, tr(L"تنبيهات هذا الماوس", L"Mouse alerts"),
                 onOff(!d->alertOff), ZA_DEV_ALERTS, 0);
         y += S(56);
         drawRow(mem, rc, pad, y,
                 tr(L"تثبيت نسبته في الشريط", L"Pin its level in tray"),
                 onOff(d->pinned), ZA_PIN, 0);
         y += S(56);
-        drawRow(mem, rc, pad, y, tr(L"إخفاء الجهاز", L"Hide device"),
+        drawRow(mem, rc, pad, y, tr(L"إخفاء الماوس", L"Hide mouse"),
                 onOff(d->hidden), ZA_HIDE, 0);
         y += S(56);
         }
@@ -2992,7 +2998,7 @@ static void paintSettings(HDC mem, RECT rc, int pad) {
         drawText(mem,
                  tr(L"اضغط أي سطر لتغييره، وكل شيء ينحفظ تلقائيًا.",
                     L"Tap a row to change it; everything saves automatically."),
-                 hint, RGB(168, 175, 188), 11, 0,
+                 hint, RGB(190, 179, 201), 11, 0,
                  (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) |
                      DT_WORDBREAK);
     } else {
@@ -3017,7 +3023,7 @@ static void paintSettings(HDC mem, RECT rc, int pad) {
                     tr(L"يعلمك إذا امتلأت البطارية", L"Tells you when charging is done"),
                     onOff(g_fullNotify), ZA_FULL, 0); ya += S(50);
         drawRowDesc(mem, colA, 0, ya, tr(L"تنبيه انقطاع الاتصال", L"Disconnect alert"),
-                    tr(L"إذا فصل جهاز فجأة", L"If a device drops suddenly"),
+                    tr(L"إذا فصل الماوس فجأة", L"If the mouse drops suddenly"),
                     onOff(g_disconnectNotify), ZA_DISCONNECT, 0); ya += S(50);
         drawRowDesc(mem, colA, 0, ya, tr(L"الهدوء أثناء اللعب", L"Quiet in fullscreen"),
                     tr(L"بدون إزعاج داخل اللعبة", L"No interruptions in game"),
@@ -3072,7 +3078,7 @@ static void paintSettings(HDC mem, RECT rc, int pad) {
         drawRowDesc(mem, colB, 0, yb, tr(L"إعادة تخصيص التجربة", L"Redo personalization"),
                     tr(L"نفس أسئلة أول تشغيل", L"The first-run questions again"),
                     tr(L"ابدأ", L"Start"), ZA_WIZARD, 0); yb += S(50);
-        drawRowDesc(mem, colB, 0, yb, tr(L"عن WATTLY", L"About WATTLY"),
+        drawRowDesc(mem, colB, 0, yb, tr(L"عن نقرة", L"About NAQRA"),
                     tr(L"الإصدار وإخلاء المسؤولية", L"Version and disclaimer"),
                     WATTLY_VERSION, ZA_ABOUT, 0); yb += S(50);
         y = ya > yb ? ya : yb;
@@ -3080,9 +3086,9 @@ static void paintSettings(HDC mem, RECT rc, int pad) {
         for (int i = 0; i < g_count; i++) if (g_dev[i].hidden) anyHidden = 1;
         if (anyHidden) {
             RECT h = {pad, y, rc.right - pad, y + S(26)};
-            drawText(mem, tr(L"أجهزة مخفية (اضغط لإعداداتها)",
-                             L"Hidden devices (tap for settings)"),
-                     h, RGB(168, 175, 188), 12, 1,
+            drawText(mem, tr(L"ماوسات مخفية (اضغط لإعداداتها)",
+                             L"Hidden mice (tap for settings)"),
+                     h, RGB(190, 179, 201), 12, 1,
                      (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) |
                          DT_VCENTER);
             y += S(30);
@@ -3130,7 +3136,7 @@ static void paintHeader(HDC mem, RECT rc, int pad, const WCHAR *title) {
     RECT back = g_langAr ? (RECT){rc.right - pad - S(86), S(14),
                                   rc.right - pad, S(50)}
                          : (RECT){pad, S(14), pad + S(86), S(50)};
-    fillRound(mem, back, S(8), RGB(42, 47, 58));
+    fillRound(mem, back, S(8), RGB(54, 46, 69));
     drawText(mem, tr(L"رجوع", L"Back"), back, RGB(240, 240, 240), 13, 1,
              DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
     addZone(back, ZA_BACK, 0);
@@ -3143,7 +3149,7 @@ static void paintHistory(HDC mem, RECT rc, int pad) {
         if (!g_dev[i].hidden) vis[nv++] = i;
     int y = S(66);
     if (nv == 0) {
-        drawRow(mem, rc, pad, y, tr(L"لا أجهزة ظاهرة", L"No visible devices"),
+        drawRow(mem, rc, pad, y, tr(L"لا ماوس ظاهر", L"No visible mouse"),
                 NULL, ZA_NONE, 0);
         return;
     }
@@ -3190,7 +3196,7 @@ static void paintHistory(HDC mem, RECT rc, int pad) {
         CloseHandle(f);
     }
     RECT chart = {pad, y, rc.right - pad, y + S(220)};
-    fillRound(mem, chart, S(12), RGB(29, 31, 36));
+    fillRound(mem, chart, S(12), RGB(41, 35, 53));
     int gx0 = chart.left + S(34), gx1 = chart.right - S(16);
     int gy0 = chart.top + S(16), gy1 = chart.bottom - S(30);
     HPEN grid = CreatePen(PS_SOLID, 1, RGB(70, 70, 70));
@@ -3228,7 +3234,7 @@ static void paintHistory(HDC mem, RECT rc, int pad) {
         drawText(mem,
                  tr(L"السجل يتبنى مع الوقت، ارجع بعد شوي",
                     L"History builds over time, check back soon"),
-                 er, RGB(168, 175, 188), 12, 0,
+                 er, RGB(190, 179, 201), 12, 0,
                  DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
     }
     y += S(236);
@@ -3265,7 +3271,7 @@ static void paintLogs(HDC mem, RECT rc, int pad) {
 
 static void drawChip(HDC mem, RECT r, const WCHAR *label, int active,
                      int action, int idx) {
-    fillRound(mem, r, S(9), active ? accentColor() : RGB(42, 47, 58));
+    fillRound(mem, r, S(9), active ? accentColor() : RGB(54, 46, 69));
     drawText(mem, label, r, active ? RGB(0, 0, 0) : RGB(230, 230, 230), 13,
              active, DT_CENTER | DT_VCENTER);
     addZone(r, action, idx);
@@ -3284,10 +3290,10 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
     int y = S(72);
     // DPI hero card with slider
     RECT card = {pad, y, rc.right - pad, y + S(226)};
-    fillRound(mem, card, S(16), RGB(29, 31, 36));
+    fillRound(mem, card, S(16), RGB(41, 35, 53));
     RECT lab = {card.left + S(24), y + S(18), card.right - S(24),
                 y + S(48)};
-    drawText(mem, L"DPI", lab, RGB(168, 175, 188), 14, 1,
+    drawText(mem, L"DPI", lab, RGB(190, 179, 201), 14, 1,
              (g_langAr ? DT_RIGHT : DT_LEFT) | DT_VCENTER);
     WCHAR big[32];
     if (d->dpi > 0) _snwprintf(big, 32, L"%d", d->dpi);
@@ -3299,7 +3305,7 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
     // slider 100..6400
     RECT track = {card.left + S(28), y + S(128), card.right - S(28),
                   y + S(140)};
-    fillRound(mem, track, S(6), RGB(46, 51, 62));
+    fillRound(mem, track, S(6), RGB(58, 49, 73));
     int dpi = d->dpi > 0 ? d->dpi : 800;
     if (dpi > 6400) dpi = 6400;
     int knobX = track.left + (track.right - track.left) * (dpi - 100) / 6300;
@@ -3320,7 +3326,7 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
                  y + S(184)};
     drawText(mem, tr(L"مراحل DPI - زر التبديل تحت الماوس يتنقل بينها",
                      L"DPI stages - the underside button cycles them"),
-             slab, RGB(168, 175, 188), 12, 0,
+             slab, RGB(190, 179, 201), 12, 0,
              (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_VCENTER);
     int chipW = (card.right - card.left - S(48) - 4 * S(10)) / 5;
     for (int i = 0; i < 5; i++) {
@@ -3367,11 +3373,11 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
     }
     // polling segmented
     RECT card2 = {pad, y, rc.right - pad, y + S(84)};
-    fillRound(mem, card2, S(16), RGB(29, 31, 36));
+    fillRound(mem, card2, S(16), RGB(41, 35, 53));
     RECT lab2 = {card2.left + S(24), y + S(14), card2.right - S(24),
                  y + S(42)};
     drawText(mem, tr(L"معدل الاستجابة", L"Polling rate"), lab2,
-             RGB(168, 175, 188), 14, 1,
+             RGB(190, 179, 201), 14, 1,
              (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_VCENTER);
     static const int rates[3] = {125, 500, 1000};
     int segW = (card2.right - card2.left - S(48) - 2 * S(10)) / 3;
@@ -3392,12 +3398,12 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
     RECT lowCard = g_langAr
         ? (RECT){pad, y, pad + halfW, y + S(104)}
         : (RECT){rc.right - pad - halfW, y, rc.right - pad, y + S(84)};
-    fillRound(mem, idleCard, S(16), RGB(29, 31, 36));
-    fillRound(mem, lowCard, S(16), RGB(29, 31, 36));
+    fillRound(mem, idleCard, S(16), RGB(41, 35, 53));
+    fillRound(mem, lowCard, S(16), RGB(41, 35, 53));
     RECT il = {idleCard.left + S(20), y + S(14), idleCard.right - S(20),
                y + S(42)};
     drawText(mem, tr(L"النوم عند الخمول", L"Idle sleep"), il,
-             RGB(168, 175, 188), 13, 1,
+             RGB(190, 179, 201), 13, 1,
              (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_VCENTER);
     static const int mins[5] = {1, 3, 5, 10, 15};
     int curMin = (d->idleSec + 30) / 60;
@@ -3413,7 +3419,7 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
     RECT ll = {lowCard.left + S(20), y + S(14), lowCard.right - S(20),
                y + S(42)};
     drawText(mem, tr(L"وضع توفير الطاقة عند", L"Low-power mode at"), ll,
-             RGB(168, 175, 188), 13, 1,
+             RGB(190, 179, 201), 13, 1,
              (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_VCENTER);
     WCHAR lv[24];
     if (d->lowThr >= 0) _snwprintf(lv, 24, L"%d%%", d->lowThr);
@@ -3434,7 +3440,7 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
     y += S(34);
     // honest support card + backup/restore (no fake buttons)
     RECT sup = {pad, y, rc.right - pad, y + S(104)};
-    fillRound(mem, sup, S(16), RGB(29, 31, 36));
+    fillRound(mem, sup, S(16), RGB(41, 35, 53));
     int viper = _wcsicmp(d->pid, L"00df") == 0 ||
                 _wcsicmp(d->pid, L"00de") == 0 ||
                 _wcsicmp(d->pid, L"00c0") == 0 ||
@@ -3451,8 +3457,8 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
     UINT al = (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_VCENTER;
     RECT l1 = {sup.left + S(20), y + S(8), sup.right - S(20), y + S(36)};
     RECT l2 = {sup.left + S(20), y + S(36), sup.right - S(20), y + S(64)};
-    drawText(mem, line1, l1, RGB(168, 175, 188), 12, 0, al);
-    drawText(mem, line2, l2, RGB(168, 175, 188), 12, 0, al);
+    drawText(mem, line1, l1, RGB(190, 179, 201), 12, 0, al);
+    drawText(mem, line2, l2, RGB(190, 179, 201), 12, 0, al);
     int bw = (sup.right - sup.left - S(52)) / 2;
     RECT bk = g_langAr ? (RECT){sup.right - S(20) - bw, y + S(66),
                                 sup.right - S(20), y + S(98)}
@@ -3471,14 +3477,14 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
 }
 
 
-// ---------- design system: soft black, calm green, bento ----------
-#define COL_BG RGB(16, 17, 20)
-#define COL_CARD RGB(31, 34, 41)
-#define COL_CARD2 RGB(34, 37, 43)
-#define COL_LINE RGB(58, 64, 76)
-#define COL_TEXT RGB(242, 244, 246)
-#define COL_MUTED RGB(164, 171, 182)
-#define COL_GREEN RGB(62, 224, 164)
+// ---------- NAQRA design system: plum ink, coral click ----------
+#define COL_BG RGB(23, 19, 31)
+#define COL_CARD RGB(39, 33, 50)
+#define COL_CARD2 RGB(45, 38, 57)
+#define COL_LINE RGB(79, 68, 99)
+#define COL_TEXT RGB(249, 245, 238)
+#define COL_MUTED RGB(190, 179, 201)
+#define COL_GREEN RGB(255, 122, 89)
 static void cardBg(HDC mem, RECT r) {
     fillRound(mem, r, S(16), COL_CARD);
     HPEN pen = CreatePen(PS_SOLID, 1, COL_LINE);
@@ -3493,7 +3499,7 @@ static void drawDot(HDC mem, int cx, int cy, COLORREF c) {
 }
 static void drawSwitch(HDC mem, RECT sw, int on) {
     fillRound(mem, sw, (sw.bottom - sw.top) / 2,
-              on ? RGB(34, 197, 140) : RGB(66, 72, 84));
+              on ? RGB(255, 122, 89) : RGB(66, 72, 84));
     int kh = sw.bottom - sw.top - S(6);
     int kx = on ? sw.right - kh - S(3) : sw.left + S(3);
     if (g_langAr) kx = on ? sw.left + S(3) : sw.right - kh - S(3);
@@ -3512,7 +3518,7 @@ static void drawBar(HDC mem, RECT bar, int percent) {
 }
 static const WCHAR *viewTitle(void) {
     switch (g_view) {
-    case 6: return tr(L"الأجهزة", L"Devices");
+    case 6: return tr(L"ماوساتي", L"My mice");
     case 7: return tr(L"الاتصالات", L"Connections");
     case 3: return tr(L"الطاقة", L"Power");
     case 4: return tr(L"سجل النشاط", L"Activity log");
@@ -3528,130 +3534,48 @@ static const WCHAR *viewTitle(void) {
     }
 }
 static void paintTopBar(HDC mem, RECT rc, RECT *content) {
-    int sw = S(202);
-    RECT side = g_langAr ? (RECT){rc.right - sw, 0, rc.right, rc.bottom}
-                         : (RECT){0, 0, sw, rc.bottom};
-    RECT body = g_langAr ? (RECT){0, 0, rc.right - sw, rc.bottom}
-                         : (RECT){sw, 0, rc.right, rc.bottom};
-    int stripH = S(54);
-    *content = (RECT){body.left, stripH, body.right, body.bottom};
-    HBRUSH b = CreateSolidBrush(RGB(20, 21, 25));
-    FillRect(mem, &side, b); DeleteObject(b);
-    RECT sep = g_langAr ? (RECT){side.left, 0, side.left + 1, rc.bottom}
-                        : (RECT){side.right - 1, 0, side.right, rc.bottom};
+    // NAQRA shell: top brand bar + pill navigation (no sidebar)
+    int headH = S(118);
+    *content = (RECT){0, headH, rc.right, rc.bottom};
+    HBRUSH b = CreateSolidBrush(RGB(30, 24, 41));
+    RECT head = {0, 0, rc.right, headH}; FillRect(mem, &head, b); DeleteObject(b);
+    RECT sep = {0, headH - 1, rc.right, headH};
     b = CreateSolidBrush(COL_LINE); FillRect(mem, &sep, b); DeleteObject(b);
     UINT align = g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT;
-    // brand
-    RECT logo = g_langAr ? (RECT){side.right - S(52), S(16), side.right - S(18), S(50)}
-                         : (RECT){side.left + S(18), S(16), side.left + S(52), S(50)};
-    fillRound(mem, logo, S(10), RGB(24, 52, 42));
-    RECT bolt = {logo.left + S(11), logo.top + S(7), logo.right - S(11),
-                 logo.bottom - S(7)};
-    fillRound(mem, bolt, S(4), COL_GREEN);
-    RECT brand = g_langAr ? (RECT){side.left + S(16), S(14), side.right - S(62), S(40)}
-                          : (RECT){side.left + S(62), S(14), side.right - S(16), S(40)};
-    drawText(mem, L"WATTLY", brand, COL_TEXT, 17, 1, align | DT_VCENTER);
-    RECT sub = brand; sub.top = S(38); sub.bottom = S(56);
-    drawText(mem, tr(L"بديل تطبيقات الشركات", L"Vendor-app alternative"),
-             sub, COL_MUTED, 9, 0, align | DT_VCENTER);
-    // grouped navigation
-    static const struct { int view; const WCHAR *ar; const WCHAR *en;
-                          const WCHAR *key; } nav[] = {
-        {0, L"الرئيسية", L"Home", L"1"},
-        {6, L"الأجهزة", L"Devices", L"2"},
-        {7, L"الاتصالات", L"Connections", L"3"},
-        {3, L"الطاقة", L"Power", L"4"},
-        {4, L"سجل النشاط", L"Activity", L"5"},
-        {1, L"الإعدادات", L"Settings", L"6"},
-        {9, L"مساعدة", L"Help", L"7"},
-    };
-    int y = S(76);
-    for (int grp = 0; grp < 2; grp++) {
-        RECT gh = {side.left + S(18), y, side.right - S(18), y + S(24)};
-        drawText(mem, grp == 0 ? tr(L"أجهزتك", L"YOUR DEVICES")
-                               : tr(L"التحكم", L"CONTROL"),
-                 gh, RGB(120, 128, 140), 10, 1, align | DT_VCENTER);
-        y += S(28);
-        int from = grp == 0 ? 0 : 4, to = grp == 0 ? 4 : 7;
-        for (int i = from; i < to; i++) {
-            int v = nav[i].view;
-            if (g_mode == 0 && !(v == 0 || v == 6 || v == 1 || v == 9)) continue;
-            if (g_mode == 1 && v == 4) continue;
-            RECT item = {side.left + S(12), y, side.right - S(12), y + S(42)};
-            int active = g_view == v ||
-                         (v == 6 && (g_view == 2 || g_view == 5)) ||
-                         (v == 1 && g_view == 8);
-            if (active) {
-                fillRound(mem, item, S(11), RGB(30, 44, 39));
-                RECT bar = g_langAr
-                    ? (RECT){item.right - S(4), y + S(9), item.right - S(1), y + S(33)}
-                    : (RECT){item.left + S(1), y + S(9), item.left + S(4), y + S(33)};
-                fillRound(mem, bar, S(2), COL_GREEN);
-            }
-            int dotX = g_langAr ? item.right - S(24) : item.left + S(24);
-            drawDot(mem, dotX, y + S(21),
-                    active ? COL_GREEN : RGB(96, 104, 116));
-            RECT lr = g_langAr
-                ? (RECT){item.left + S(38), y, item.right - S(40), y + S(42)}
-                : (RECT){item.left + S(40), y, item.right - S(38), y + S(42)};
-            drawText(mem, tr(nav[i].ar, nav[i].en), lr,
-                     active ? COL_TEXT : RGB(198, 204, 214), 13, active,
-                     align | DT_VCENTER);
-            RECT kr = g_langAr
-                ? (RECT){item.left + S(8), y, item.left + S(34), y + S(42)}
-                : (RECT){item.right - S(34), y, item.right - S(8), y + S(42)};
-            drawText(mem, nav[i].key, kr, RGB(110, 118, 130), 10, 0,
-                     DT_CENTER | DT_VCENTER);
-            addZone(item, ZA_NAV, v);
-            y += S(47);
-        }
-        y += S(12);
-    }
-    // bottom: help card + update button (always visible)
-    RECT help = {side.left + S(12), rc.bottom - S(158),
-                 side.right - S(12), rc.bottom - S(84)};
-    cardBg(mem, help);
-    RECT ht = {help.left + S(14), help.top + S(10), help.right - S(14),
-               help.top + S(34)};
-    drawText(mem, tr(L"تحتاج مساعدة؟", L"Need help?"), ht, COL_TEXT, 12, 1,
+    RECT logo = g_langAr ? (RECT){rc.right - S(64), S(14), rc.right - S(20), S(58)}
+                         : (RECT){S(20), S(14), S(64), S(58)};
+    fillRound(mem, logo, S(13), COL_GREEN);
+    RECT mouse = {logo.left + S(15), logo.top + S(8), logo.right - S(15),
+                  logo.bottom - S(6)};
+    fillRound(mem, mouse, S(7), RGB(255, 250, 244));
+    RECT wheel = {logo.left + S(20), logo.top + S(11), logo.right - S(20),
+                  logo.top + S(20)};
+    fillRound(mem, wheel, S(2), RGB(23, 19, 31));
+    drawDot(mem, logo.left + S(7), logo.top + S(7), RGB(255, 250, 244));
+    drawDot(mem, logo.right - S(7), logo.top + S(7), RGB(255, 250, 244));
+    RECT brand = g_langAr ? (RECT){rc.right - S(430), S(12), rc.right - S(76), S(42)}
+                          : (RECT){S(76), S(12), S(430), S(42)};
+    drawText(mem, tr(L"نقرة  NAQRA", L"NAQRA"), brand, COL_TEXT, 20, 1,
              align | DT_VCENTER);
-    RECT hs = {help.left + S(14), help.top + S(34), help.right - S(14),
-               help.top + S(56)};
-    WCHAR st[80];
-    if (lowestPercent() >= 0)
-        _snwprintf(st, 80, tr(L"أقل بطارية %d%% - %d جهاز",
-                              L"Lowest %d%% - %d devices"),
-                   lowestPercent(), g_count);
-    else
-        _snwprintf(st, 80, tr(L"%d جهاز متصل", L"%d devices"), g_count);
-    drawText(mem, st, hs, COL_MUTED, 11, 0, align | DT_VCENTER);
-    addZone(help, ZA_NAV, 9);
+    RECT sub = brand; sub.top = S(40); sub.bottom = S(60);
+    drawText(mem, tr(L"ماوسك فقط: بطارية وتحكم، بدون تطبيق الشركة",
+                     L"Mouse only: battery and control, no vendor app"),
+             sub, COL_MUTED, 10, 0, align | DT_VCENTER);
     int hasUpdate = wcsstr(g_updateStatus, L"تحديث جديد") ||
                     wcsstr(g_updateStatus, L"available");
     WCHAR upd[80];
     _snwprintf(upd, 80, tr(L"تحديث GitHub - %s", L"GitHub update - %s"),
                WATTLY_VERSION);
-    RECT ubtn = {side.left + S(12), rc.bottom - S(72),
-                 side.right - S(12), rc.bottom - S(22)};
-    fillRound(mem, ubtn, S(12), hasUpdate ? COL_GREEN : RGB(38, 42, 50));
-    drawText(mem, hasUpdate ? tr(L"يوجد تحديث جديد", L"Update available")
-                            : upd,
-             ubtn, hasUpdate ? RGB(10, 26, 20) : COL_TEXT, 12, 1,
+    RECT ubtn = g_langAr ? (RECT){S(18), S(14), S(196), S(50)}
+                         : (RECT){rc.right - S(196), S(14), rc.right - S(18), S(50)};
+    fillRound(mem, ubtn, S(12), hasUpdate ? COL_GREEN : RGB(52, 44, 66));
+    drawText(mem, hasUpdate ? tr(L"يوجد تحديث جديد", L"Update available") : upd,
+             ubtn, hasUpdate ? RGB(35, 18, 12) : COL_TEXT, 12, 1,
              DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
     addZone(ubtn, ZA_UPDATE, 0);
-    // thin top strip over content: section title + status + refresh
-    RECT strip = {body.left, 0, body.right, stripH};
-    b = CreateSolidBrush(RGB(19, 20, 24)); FillRect(mem, &strip, b);
-    DeleteObject(b);
-    RECT ssep = {body.left, stripH - 1, body.right, stripH};
-    b = CreateSolidBrush(COL_LINE); FillRect(mem, &ssep, b); DeleteObject(b);
-    RECT tt = g_langAr ? (RECT){body.left + S(210), 0, body.right - S(22), stripH}
-                       : (RECT){body.left + S(22), 0, body.right - S(210), stripH};
-    drawText(mem, viewTitle(), tt, COL_TEXT, 16, 1, align | DT_VCENTER);
-    RECT refresh = g_langAr
-        ? (RECT){body.left + S(18), S(11), body.left + S(118), S(43)}
-        : (RECT){body.right - S(118), S(11), body.right - S(18), S(43)};
-    fillRound(mem, refresh, S(10), RGB(38, 42, 50));
+    RECT refresh = g_langAr ? (RECT){S(206), S(14), S(296), S(50)}
+                            : (RECT){rc.right - S(296), S(14), rc.right - S(206), S(50)};
+    fillRound(mem, refresh, S(12), RGB(52, 44, 66));
     drawText(mem, tr(L"تحديث", L"Refresh"), refresh, COL_TEXT, 12, 1,
              DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
     addZone(refresh, ZA_REFRESH, 0);
@@ -3661,16 +3585,41 @@ static void paintTopBar(HDC mem, RECT rc, RECT *content) {
         _snwprintf(pill, 80, tr(L"آخر فحص %s", L"Checked %s"), g_lastUpdate);
     else
         copyW(pill, 80, tr(L"جارٍ الفحص", L"Scanning"));
-    RECT pr = g_langAr
-        ? (RECT){body.left + S(128), S(11), body.left + S(252), S(43)}
-        : (RECT){body.right - S(252), S(11), body.right - S(128), S(43)};
-    fillRound(mem, pr, S(10), RGB(26, 28, 33));
-    drawDot(mem, g_langAr ? pr.right - S(16) : pr.left + S(16), S(27),
-            COL_GREEN);
-    RECT pt = g_langAr ? (RECT){pr.left + S(8), S(11), pr.right - S(28), S(43)}
-                       : (RECT){pr.left + S(28), S(11), pr.right - S(8), S(43)};
+    RECT pr = g_langAr ? (RECT){S(18), S(58), S(196), S(86)}
+                       : (RECT){rc.right - S(196), S(58), rc.right - S(18), S(86)};
+    drawDot(mem, g_langAr ? pr.right - S(10) : pr.left + S(10), S(72), COL_GREEN);
+    RECT pt = g_langAr ? (RECT){pr.left, S(58), pr.right - S(22), S(86)}
+                       : (RECT){pr.left + S(22), S(58), pr.right, S(86)};
     drawText(mem, pill, pt, COL_MUTED, 11, 0,
-             DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
+             (g_langAr ? DT_RIGHT | DT_RTLREADING : DT_LEFT) | DT_VCENTER);
+    static const struct { int view; const WCHAR *ar; const WCHAR *en; } nav[] = {
+        {0, L"الرئيسية", L"Home"}, {6, L"ماوساتي", L"My mice"},
+        {7, L"الاتصالات", L"Connections"}, {3, L"الطاقة", L"Power"},
+        {4, L"سجل النشاط", L"Activity"}, {1, L"الإعدادات", L"Settings"},
+        {9, L"مساعدة", L"Help"},
+    };
+    int shown[7], ns = 0;
+    for (int i = 0; i < 7; i++) {
+        int v = nav[i].view;
+        if (g_mode == 0 && !(v == 0 || v == 6 || v == 1 || v == 9)) continue;
+        if (g_mode == 1 && v == 4) continue;
+        shown[ns++] = i;
+    }
+    int gap = S(8), margin = S(18);
+    int pw = (rc.right - margin * 2 - gap * (ns - 1)) / ns;
+    for (int k = 0; k < ns; k++) {
+        int i = shown[k], v = nav[i].view;
+        int x = g_langAr ? rc.right - margin - pw - k * (pw + gap)
+                         : margin + k * (pw + gap);
+        RECT item = {x, S(88), x + pw, S(110)};
+        int active = g_view == v || (v == 6 && (g_view == 2 || g_view == 5)) ||
+                     (v == 1 && g_view == 8);
+        fillRound(mem, item, S(11), active ? COL_GREEN : RGB(45, 38, 57));
+        drawText(mem, tr(nav[i].ar, nav[i].en), item,
+                 active ? RGB(35, 18, 12) : COL_TEXT, 12, active,
+                 DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
+        addZone(item, ZA_NAV, v);
+    }
 }
 static const WCHAR *connectionText(Device *d);
 static void paintDeviceCard(HDC mem, RECT card, Device *d, int idx) {
@@ -3771,7 +3720,7 @@ static void paintDashboard(HDC mem, RECT rc, int devicesOnly) {
         }
         Device *d = &g_dev[hero];
         RECT heroCard = {rc.left + pad, y, rc.right - pad, y + S(190)};
-        fillRound(mem, heroCard, S(18), RGB(29, 31, 36));
+        fillRound(mem, heroCard, S(18), RGB(41, 35, 53));
         addZone(heroCard, ZA_CARD, hero);
         int cx = g_langAr ? heroCard.left + S(110) : heroCard.right - S(110);
         drawRing(mem, cx, y + S(95), S(68), d->percent);
@@ -3793,13 +3742,13 @@ static void paintDashboard(HDC mem, RECT rc, int devicesOnly) {
                    d->connected == 0 ? tr(L"غير متصل", L"Disconnected")
                                      : tr(L"متصل", L"Connected"),
                    d->charging == 1 ? tr(L" - يشحن", L" - charging") : L"");
-        drawText(mem, meta, mr, RGB(168, 175, 188), 14, 0,
+        drawText(mem, meta, mr, RGB(190, 179, 201), 14, 0,
                  align | DT_VCENTER);
         RECT sr = nr; sr.top = y + S(112); sr.bottom = y + S(156);
         WCHAR stats[192];
         _snwprintf(stats, 192,
-                   tr(L"%d جهاز ظاهر - %d متصل - أقل بطارية %d%%",
-                      L"%d devices - %d connected - lowest %d%%"),
+                   tr(L"%d ماوس ظاهر - %d متصل - أقل بطارية %d%%",
+                      L"%d mice - %d connected - lowest %d%%"),
                    nv, connected, lowestPercent());
         drawText(mem, stats, sr, accentColor(), 14, 1,
                  align | DT_VCENTER);
@@ -3807,22 +3756,22 @@ static void paintDashboard(HDC mem, RECT rc, int devicesOnly) {
     }
     if (nv == 0) {
         RECT card = {rc.left + pad, y, rc.right - pad, y + S(170)};
-        fillRound(mem, card, S(16), RGB(29, 31, 36));
+        fillRound(mem, card, S(16), RGB(41, 35, 53));
         RECT t1 = {card.left + S(28), y + S(24), card.right - S(28),
                    y + S(62)};
         drawText(mem,
-                 tr(L"ما لقيت أجهزة تعرض بطاريتها لويندوز",
-                    L"No devices report their battery to Windows"),
+                 tr(L"ما لقيت ماوس يعرض بطاريته",
+                    L"No mouse reports its battery"),
                  t1, RGB(255, 255, 255), 17, 1,
                  (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) |
                      DT_VCENTER);
         RECT t2 = {card.left + S(28), y + S(66), card.right - S(28),
                    y + S(116)};
         drawText(mem,
-                 tr(L"وصّل ماوسك أو سماعتك أو يد التحكم وبيظهر هنا تلقائيًا.",
+                 tr(L"وصّل ماوسك وبيظهر هنا تلقائيًا.",
                     L"Connect your mouse, headset or controller and it "
                     "appears here automatically."),
-                 t2, RGB(168, 175, 188), 13, 0,
+                 t2, RGB(190, 179, 201), 13, 0,
                  (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) |
                      DT_WORDBREAK);
         g_btnBt = g_langAr
@@ -3918,7 +3867,7 @@ static void paintConnections(HDC mem, RECT rc, int pad) {
                    d->connected == 0 ? tr(L"غير متصل", L"Disconnected")
                                      : tr(L"متصل", L"Connected"),
                    capabilityText(d));
-        drawText(mem, st, sub, RGB(168, 175, 188), 11, 0,
+        drawText(mem, st, sub, RGB(190, 179, 201), 11, 0,
                  (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) |
                      DT_VCENTER);
         y += S(14);
@@ -3960,7 +3909,7 @@ static void paintInfoCard(HDC mem, RECT card, const WCHAR *title,
     RECT b = g_langAr
         ? (RECT){card.right - S(138), card.bottom - S(52), card.right - S(18), card.bottom - S(16)}
         : (RECT){card.left + S(18), card.bottom - S(52), card.left + S(138), card.bottom - S(16)};
-    fillRound(mem, b, S(10), RGB(38, 42, 50));
+    fillRound(mem, b, S(10), RGB(52, 44, 66));
     drawText(mem, btn, b, COL_TEXT, 12, 1,
              DT_CENTER | DT_VCENTER | (g_langAr ? DT_RTLREADING : 0));
     addZone(card, action, idx);
@@ -3983,8 +3932,8 @@ static void paintHome(HDC mem, RECT rc) {
     if (nv == 0) {
         RECT card = {x0, y0, x0 + W, y0 + H};
         paintInfoCard(mem, card,
-            tr(L"ما فيه أجهزة ظاهرة بعد", L"No devices yet"),
-            tr(L"وصّل ماوسك أو كيبوردك أو سماعتك أو يد التحكم، وبيظهر هنا تلقائيًا مع بطاريته. WATTLY بديل خفيف عن تطبيقات الشركات: بدون حساب وبياناتك محلية.",
+            tr(L"ما فيه ماوس ظاهر بعد", L"No mouse yet"),
+            tr(L"وصّل ماوسك وبيظهر هنا تلقائيًا مع بطاريته وتحكمه. نقرة بديل خفيف عن تطبيق شركة الماوس: بدون حساب وبياناتك محلية.",
                L"Connect your mouse, keyboard, headset or controller and it appears here with its battery. A light vendor-app alternative: no account, local data."),
             tr(L"الاتصالات", L"Connections"), ZA_NAV, 7);
         return;
@@ -4037,8 +3986,8 @@ static void paintHome(HDC mem, RECT rc) {
     }
     WCHAR stats[224];
     _snwprintf(stats, 224,
-               tr(L"%d جهاز - %d متصل\n%s\n%s - %s",
-                  L"%d devices - %d connected\n%s\n%s - %s"),
+               tr(L"%d ماوس - %d متصل\n%s\n%s - %s",
+                  L"%d mice - %d connected\n%s\n%s - %s"),
                nv, connected,
                alerts ? tr(L"فيه تنبيه يحتاج انتباهك", L"An alert needs attention")
                       : tr(L"كل شيء تمام، لا تنبيهات", L"All good, no alerts"),
@@ -4059,10 +4008,10 @@ static void paintHome(HDC mem, RECT rc) {
             paintDeviceCard(mem, card, &g_dev[others[s2]], others[s2]);
         else
             paintInfoCard(mem, card,
-                tr(L"أجهزتك في مكان واحد", L"All devices, one place"),
-                tr(L"ماوس وكيبورد وسماعة ويد تحكم، بدون برامج شركات ثقيلة.",
+                tr(L"ماوساتك في مكان واحد", L"All your mice, one place"),
+                tr(L"بطارية وتحكم ماوسك، بدون تطبيق شركة ثقيل.",
                    L"Mouse, keyboard, headset and controller, no heavy vendor apps."),
-                tr(L"الأجهزة", L"Devices"), ZA_NAV, 6);
+                tr(L"ماوساتي", L"My mice"), ZA_NAV, 6);
     }
     RECT wave = {restX, y0 + rowH + gap, restX + restW,
                  y0 + rowH * 2 + gap};
@@ -4070,7 +4019,7 @@ static void paintHome(HDC mem, RECT rc) {
     addZone(wave, ZA_NAV, 3);
     RECT wt = {wave.left + S(18), wave.top + S(12), wave.right - S(18),
                wave.top + S(40)};
-    drawText(mem, tr(L"طاقة أجهزتك", L"Device energy"), wt, COL_TEXT, 15, 1,
+    drawText(mem, tr(L"طاقة ماوساتك", L"Mouse energy"), wt, COL_TEXT, 15, 1,
              align | DT_VCENTER);
     int sum = 0, cnt = 0;
     for (int i = 0; i < nv; i++)
@@ -4174,16 +4123,16 @@ static void paintHelp(HDC mem, RECT rc, int pad) {
     paintHeader(mem, rc, pad, tr(L"مساعدة بسيطة", L"Simple help"));
     UINT al = g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT;
     static const WCHAR *stepsAr[6] = {
-        L"وصّل ماوسك أو سماعتك بالكمبيوتر مثل ما تسوي دائمًا.",
-        L"افتح WATTLY وبتشوف أجهزتك وبطاريتها في الرئيسية.",
-        L"اضغط أي جهاز عشان تشوف تفاصيله وتتحكم فيه.",
-        L"إذا قربت البطارية تخلص بيجيك تنبيه قبل ما يطفي الجهاز.",
+        L"وصّل ماوسك بالكمبيوتر مثل ما تسوي دائمًا.",
+        L"افتح نقرة وبتشوف ماوساتك وبطاريتها في الرئيسية.",
+        L"اضغط ماوسك عشان تشوف تفاصيله وتتحكم بسرعته وإعداداته.",
+        L"إذا قربت بطارية الماوس تخلص بيجيك تنبيه قبل ما يطفي.",
         L"التحديث يوصلك داخل البرنامج، اضغطه وبيتحمل بنفسه.",
         L"اختصارات: أرقام 1 إلى 7 للتنقل، F5 للتحديث، Esc للرجوع."};
     static const WCHAR *stepsEn[6] = {
-        L"Connect your mouse or headset as you always do.",
-        L"Open WATTLY and see your devices and batteries at home.",
-        L"Tap any device to see details and control it.",
+        L"Connect your mouse as you always do.",
+        L"Open NAQRA and see your mice and batteries at home.",
+        L"Tap your mouse to see details and control its speed and settings.",
         L"You get an alert before a battery runs out.",
         L"Updates arrive in-app; tap once and it downloads itself.",
         L"Shortcuts: keys 1-7 to navigate, F5 refresh, Esc back."};
@@ -4203,7 +4152,7 @@ static void paintHelp(HDC mem, RECT rc, int pad) {
     }
     for (int i = 0; i < 6; i++) {
         RECT card = {pad, y, rc.right - pad, y + S(72)};
-        fillRound(mem, card, S(16), RGB(29, 31, 36));
+        fillRound(mem, card, S(16), RGB(41, 35, 53));
         int nx = g_langAr ? card.right - S(44) : card.left + S(44);
         RECT num = {nx - S(22), y + S(14), nx + S(22), y + S(58)};
         fillRound(mem, num, S(22), accentColor());
@@ -4229,19 +4178,19 @@ static void paintHelp(HDC mem, RECT rc, int pad) {
                 L"Run anyway. هذا طبيعي للبرامج الجديدة.",
                 L"If Windows warns on first run: tap More info, then "
                 L"Run anyway. Normal for new apps."),
-             note, RGB(168, 175, 188), 13, 0, al | DT_WORDBREAK);
+             note, RGB(190, 179, 201), 13, 0, al | DT_WORDBREAK);
 }
 static void paintWizard(HDC mem, RECT rc, int pad) {
     UINT al = g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT;
     static const WCHAR *titlesAr[6] = {
-        L"أهلًا بك في WATTLY", L"كيف تبي تجربتك؟", L"اختر لونك",
+        L"أهلًا بك في نقرة", L"كيف تبي تجربتك؟", L"اختر لونك",
         L"نسبة البطارية على الشاشة", L"شكل النسبة ومكانها",
         L"آخر خطوة"};
     static const WCHAR *titlesEn[6] = {
-        L"Welcome to WATTLY", L"How do you want it?", L"Pick your color",
+        L"Welcome to NAQRA", L"How do you want it?", L"Pick your color",
         L"On-screen battery", L"Shape and position", L"Last step"};
     static const WCHAR *subsAr[6] = {
-        L"بنخصص البرنامج على ذوقك في ثواني، وتقدر تغيّر كل شيء بعدين من الإعدادات.",
+        L"بديل خفيف عن تطبيق شركة الماوس. بنخصصه على ذوقك في ثواني، وتقدر تغيّر كل شيء بعدين.",
         L"بسيط للمبتدئ، متوسط للاستخدام اليومي، معقد للي يبي كل التفاصيل.",
         L"اللون بينطبق على كل الواجهة.",
         L"مربع صغير يوريك أقل بطارية، ويختفي تلقائيًا حماية لشاشات OLED.",
@@ -4334,9 +4283,9 @@ static void paint(HWND hwnd) {
     HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
     HGDIOBJ ob = SelectObject(mem, bmp);
     SetBkMode(mem, TRANSPARENT);
-    HBRUSH bg = CreateSolidBrush(RGB(16, 17, 20));
+    HBRUSH bg = CreateSolidBrush(RGB(23, 19, 31));
     FillRect(mem, &rc, bg); DeleteObject(bg);
-    g_zoneCount = 0;
+    g_zoneCount = 0; g_zoneOffX = 0; g_zoneOffY = 0;
     RECT content;
     paintTopBar(mem, rc, &content);
     int pad = S(18);
@@ -4369,15 +4318,15 @@ static void paint(HWND hwnd) {
             HDC tmp = CreateCompatibleDC(dc);
             HBITMAP tb = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
             HGDIOBJ tob = SelectObject(tmp, tb);
-            HBRUSH bb = CreateSolidBrush(RGB(18, 19, 22));
+            HBRUSH bb = CreateSolidBrush(RGB(28, 23, 38));
             FillRect(tmp, &rc, bb); DeleteObject(bb);
             int cx = rc.right / 2, cy = rc.bottom / 2;
             int r = (int)(S(54) * (0.7f + 0.3f * ease));
             RECT logo = {cx - r, cy - r, cx + r, cy + r};
-            fillRound(tmp, logo, S(24), RGB(29, 31, 36));
+            fillRound(tmp, logo, S(24), RGB(41, 35, 53));
             RECT bt = {cx - S(120), cy + r + S(16), cx + S(120),
                        cy + r + S(52)};
-            drawText(tmp, L"WATTLY", bt, RGB(255,255,255), 22, 1,
+            drawText(tmp, L"NAQRA", bt, RGB(255,255,255), 22, 1,
                      DT_CENTER | DT_VCENTER);
             BLENDFUNCTION bf = {AC_SRC_OVER, 0, (BYTE)alpha, 0};
             AlphaBlend(mem, 0, 0, rc.right, rc.bottom, tmp, 0, 0,
@@ -4498,7 +4447,7 @@ static void handleZone(HWND hwnd, int action, int idx) {
     case ZA_SHAPE:
         if (d) {
             int cur = d->shapeOverride; // -1 auto, 0..4
-            d->shapeOverride = cur >= 5 ? -1 : cur + 1;
+            d->shapeOverride = cur >= 1 ? -1 : cur + 1;
             saveDeviceSettings(d);
         }
         break;
@@ -4767,7 +4716,7 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_trayIcon = makeTrayIcon(lowestPercent());
         g_nid.hIcon = g_trayIcon;
         g_nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
-        copyW(g_nid.szTip, 128, tr(L"بطارية الأجهزة اللاسلكية", L"Wireless device battery"));
+        copyW(g_nid.szTip, 128, tr(L"بطارية الماوس", L"Mouse battery"));
         Shell_NotifyIconW(NIM_ADD, &g_nid);
         Shell_NotifyIconW(NIM_SETVERSION, &g_nid);
         updateTray();
@@ -4910,8 +4859,8 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_CTLCOLOREDIT: {
         static HBRUSH editBg = NULL;
-        if (!editBg) editBg = CreateSolidBrush(RGB(42, 47, 58));
-        SetBkColor((HDC)wp, RGB(42, 47, 58));
+        if (!editBg) editBg = CreateSolidBrush(RGB(54, 46, 69));
+        SetBkColor((HDC)wp, RGB(54, 46, 69));
         SetTextColor((HDC)wp, RGB(255, 255, 255));
         return (LRESULT)editBg;
     }
@@ -4957,7 +4906,7 @@ static LRESULT CALLBACK overlayProc(HWND hwnd, UINT msg, WPARAM wp,
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps; HDC dc = BeginPaint(hwnd, &ps);
         RECT rc; GetClientRect(hwnd, &rc);
-        HBRUSH bg = CreateSolidBrush(RGB(18, 19, 22));
+        HBRUSH bg = CreateSolidBrush(RGB(28, 23, 38));
         FillRect(dc, &rc, bg); DeleteObject(bg);
         SetBkMode(dc, TRANSPARENT);
         int pct = lowestPercent();
@@ -4972,13 +4921,13 @@ static LRESULT CALLBACK overlayProc(HWND hwnd, UINT msg, WPARAM wp,
                      DT_CENTER | DT_VCENTER);
         } else if (g_overlayShape == 1) {
             RECT pill = {S(4), S(4), rc.right - S(4), rc.bottom - S(4)};
-            fillRound(dc, pill, S(22), RGB(29, 31, 36));
+            fillRound(dc, pill, S(22), RGB(41, 35, 53));
             drawText(dc, t, pill, accentColor(), 18, 1,
                      DT_CENTER | DT_VCENTER);
         } else if (g_overlayShape == 2) {
             RECT bar = {S(10), rc.bottom / 2 - S(7), rc.right - S(10),
                         rc.bottom / 2 + S(7)};
-            fillRound(dc, bar, S(7), RGB(46, 51, 62));
+            fillRound(dc, bar, S(7), RGB(58, 49, 73));
             if (pct > 0) {
                 RECT fill = bar;
                 fill.right = bar.left + (bar.right - bar.left) * pct / 100;
@@ -5059,7 +5008,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
     if (dpi >= 72) g_scale = dpi / 96.0f;
 
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName,
-        L"WATTLY",
+        L"NAQRA",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, S(440), S(420),
         NULL, NULL, inst, NULL);
@@ -5069,13 +5018,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
         WNDCLASSW oc; memset(&oc, 0, sizeof(oc));
         oc.lpfnWndProc = overlayProc;
         oc.hInstance = inst;
-        oc.lpszClassName = L"WattlyOverlay";
+        oc.lpszClassName = L"NaqraOverlay";
         oc.hCursor = LoadCursorW(NULL, IDC_HAND);
         RegisterClassW(&oc);
         g_overlay = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED |
                 WS_EX_NOACTIVATE,
-            oc.lpszClassName, L"WATTLY", WS_POPUP, 0, 0, S(96), S(104),
+            oc.lpszClassName, L"NAQRA", WS_POPUP, 0, 0, S(96), S(104),
             NULL, NULL, inst, NULL);
         if (g_overlay) {
             SetLayeredWindowAttributes(g_overlay, 0, 238, LWA_ALPHA);
@@ -5136,7 +5085,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
             int ans = MessageBoxW(hwnd,
                 tr(L"تبغى التطبيق يشتغل تلقائيًا مع ويندوز؟\nتقدر تغيّرها أي وقت من الإعدادات.",
                    L"Start automatically with Windows?\nYou can change this anytime in settings."),
-                L"WATTLY",
+                L"NAQRA",
                 MB_YESNO | MB_ICONQUESTION | (g_langAr ? MB_RTLREADING : 0));
             setAutostart(ans == IDYES);
             if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\WirelessBatteryMonitor",

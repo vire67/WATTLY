@@ -7,8 +7,8 @@
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 4,7,0,0
- PRODUCTVERSION 4,7,0,0
+ FILEVERSION 0,0,2,0
+ PRODUCTVERSION 0,0,2,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0
  FILEOS 0x40004L
@@ -20,12 +20,12 @@ BEGIN
     BLOCK "040904b0"
     BEGIN
       VALUE "CompanyName", "bksc"
-      VALUE "FileDescription", "WATTLY - Wireless Battery Monitor"
-      VALUE "FileVersion", "4.7.0.0"
-      VALUE "InternalName", "WATTLY"
-      VALUE "OriginalFilename", "WATTLY.exe"
-      VALUE "ProductName", "WATTLY"
-      VALUE "ProductVersion", "4.7.0.0"
+      VALUE "FileDescription", "NAQRA - Mouse Battery and Control"
+      VALUE "FileVersion", "0.0.2.0"
+      VALUE "InternalName", "NAQRA"
+      VALUE "OriginalFilename", "NAQRA.exe"
+      VALUE "ProductName", "NAQRA"
+      VALUE "ProductVersion", "0.0.2.0"
     END
   END
   BLOCK "VarFileInfo"
