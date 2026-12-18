@@ -1,4 +1,11 @@
 # Changelog
+## 0.0.4 — widest mouse support + real auto-update
+- Battery adapters: Compx v2 (25A7), Sinowealth family, HyperX
+  Pulsefire Haste Wireless, Keychron/Lemokey, standard HID battery
+- Recognition database: ~89 VIDs, ~70 brands, 87 model entries
+- In-app auto-update: startup/manual check, download with progress,
+  SHA256 verification, consent-based self-install, rollback
+- Honest "awaiting hardware test" labels in app and docs
 ## 0.0.3 — NITE GEAR
 - Radical evolution of WATTLY/NAQRA under NITE: mouse-only universal
   control, sidebar sections (Overview, Sensitivity, Buttons, Lighting,

@@ -1,4 +1,4 @@
-// NITE GEAR 0.0.3 - universal mouse management, Native C/Win32, one EXE.
+// NITE GEAR 0.0.4 - universal mouse management, Native C/Win32, one EXE.
 // Evolution of WATTLY/NAQRA: same tested discovery/protocol engine,
 // capability-based adapters, honest support levels, no fake controls.
 // No account, no ads, no telemetry. Local data only (registry + AppData).
@@ -18,8 +18,9 @@
 #include <psapi.h>
 #include <commdlg.h>
 #include "decoders.h"
+#include "update_logic.h"
 
-#define NG_VERSION L"0.0.3"
+#define NG_VERSION L"0.0.4"
 #define NG_REPO L"vire67/WATTLY"
 #define MAX_DEVICES 32
 #define WM_TRAYICON (WM_APP + 1)
@@ -30,7 +31,9 @@
 #define ID_ANIM 3
 
 enum { PROTO_NONE = 0, PROTO_RAZER = 1, PROTO_LOGITECH = 2,
-       PROTO_STEELSERIES = 3, PROTO_COMPX = 4, PROTO_ENDGAME = 5 };
+       PROTO_STEELSERIES = 3, PROTO_COMPX = 4, PROTO_ENDGAME = 5,
+       PROTO_HYPERX = 6, PROTO_SINOWEALTH = 7, PROTO_KEYCHRON = 8,
+       PROTO_HID_BATTERY = 9, PROTO_BLUETOOTH = 10 };
 enum { SEC_OVERVIEW, SEC_SENS, SEC_BUTTONS, SEC_LIGHT, SEC_PERF,
        SEC_BATTERY, SEC_PROFILES, SEC_INFO, SEC_SETTINGS, SEC_COUNT };
 
@@ -56,6 +59,7 @@ static float g_scale = 1.0f;
 static int g_langAr = 1, g_langSetting = 0; // 0 auto 1 ar 2 en
 static int g_notify = 1, g_warnThr = 20, g_critThr = 10, g_quietFs = 1;
 static int g_refreshSec = 60, g_minTray = 1, g_startMin = 0;
+static int g_autoUpdate = 1; // check GitHub at startup (download needs consent)
 static int g_reduceMotion = 0, g_preview = 0, g_scanning = 0;
 static WCHAR g_status[200] = L"";
 static volatile LONG g_scanBusy = 0, g_mouseBusy = 0;
@@ -101,6 +105,25 @@ static const BrandVid BRAND_VIDS[] = {
     {0x1915,L"Darmoshark / Ninjutso"},{0x36A7,L"WLmouse"},{0x33E4,L"G-Wolves"},
     {0x3057,L"VAXEE"},{0x5253,L"MCHOSE"},{0x391D,L"VGN"},{0x379A,L"HATOR"},
     {0x3770,L"Hitscan"},{0x093A,L"Ninjutso"},{0x05AC,L"Apple"},
+    {0x25A7,L"Compx OEM (Redragon/Ajazz/AULA)"},{0x362D,L"Lemokey / Keychron"},
+    {0x2FE5,L"VXE / ATK"},{0x395A,L"ATK"},{0x372E,L"VXE"},{0x3734,L"VXE / ATK"},
+    {0x3556,L"ATK / VXE"},{0x3F39,L"ATK"},{0x37B0,L"Zaopin / WLmouse"},
+    {0x3730,L"Lamzu"},{0x374A,L"Lamzu"},{0x372F,L"Ninjutso"},{0x391E,L"VGN"},
+    {0x3954,L"MCHOSE"},{0x3A60,L"MCHOSE"},{0x0C45,L"Attack Shark / AULA / Delux OEM"},
+    {0x1B3F,L"Delux"},{0x249A,L"Delux / Ajazz"},{0x25A2,L"Redragon"},
+    {0x320E,L"Redragon / Fantech"},{0x30FA,L"Fantech"},{0x0D8C,L"Fantech / Havit OEM"},
+    {0x2A7A,L"Havit"},{0x2583,L"Havit"},{0x1A81,L"Rapoo / Holtek"},
+    {0x24A9,L"Rapoo"},{0x320F,L"AULA / MCHOSE / VGN"},{0x2E3C,L"AULA"},
+    {0x28DA,L"Machenike"},{0x1A2D,L"Machenike OEM"},{0x3150,L"Akko"},
+    {0x3555,L"Akko / MonsGeek"},{0x3837,L"Epomaker"},{0x19F5,L"NuPhy"},
+    {0x05AC,L"Apple"},{0x045E,L"Microsoft"},{0x04F2,L"Chicony OEM"},
+    {0x17EF,L"Lenovo"},{0x413C,L"Dell"},{0x03F0,L"HP / HyperX"},
+    {0x1E71,L"Turtle Beach"},{0x10F5,L"Turtle Beach / Roccat"},
+    {0x3537,L"GameSir"},{0x2DC8,L"8BitDo"},{0x2E8A,L"8BitDo"},
+    {0x256C,L"Huion / XP-Pen"},{0x27B8,L"Wacom"},{0x056A,L"Wacom"},
+    {0x0461,L"Primax OEM"},{0x1C4F,L"SiGma OEM"},{0x04D9,L"Holtek OEM"},
+    {0x093A,L"PixArt OEM"},{0x192F,L"Avago OEM"},{0x1BCF,L"Sunplus OEM"},
+    {0x1B3F,L"Generalplus OEM"},{0x30B5,L"Keychron OEM"},
     {0,NULL}
 };
 static const WCHAR *brandFromVid(int vid) {
@@ -120,7 +143,13 @@ static const WCHAR *brandFromName(const WCHAR *name) {
         {L"hyperx",L"HyperX"},{L"glorious",L"Glorious"},{L"finalmouse",L"Finalmouse"},
         {L"pulsar",L"Pulsar"},{L"endgame",L"Endgame Gear"},{L"zowie",L"Zowie / BenQ"},
         {L"cooler master",L"Cooler Master"},{L"roccat",L"Roccat"},
-        {L"vgn",L"VGN"},{L"vxe",L"VXE"},{L"atk",L"ATK"},{NULL,NULL}};
+        {L"vgn",L"VGN"},{L"vxe",L"VXE"},{L"atk",L"ATK"},
+        {L"akko",L"Akko"},{L"monsgeek",L"MonsGeek"},{L"epomaker",L"Epomaker"},
+        {L"nuphy",L"NuPhy"},{L"lemokey",L"Lemokey"},{L"turtle beach",L"Turtle Beach"},
+        {L"gamesir",L"GameSir"},{L"8bitdo",L"8BitDo"},{L"g-wolves",L"G-Wolves"},
+        {L"vaxee",L"VAXEE"},{L"wlmouse",L"WLmouse"},{L"hator",L"HATOR"},
+        {L"microsoft",L"Microsoft"},{L"lenovo",L"Lenovo"},{L"apple",L"Apple"},
+        {L"asus",L"ASUS ROG"},{L"msi",L"MSI"},{NULL,NULL}};
     for (int i = 0; map[i].k; i++) if (containsI(name, map[i].k)) return map[i].b;
     return NULL;
 }
@@ -149,10 +178,11 @@ static const ModelInfo MODELS[] = {
     {0x1038,0x1874,L"SteelSeries Prime Mini Wireless",L"SteelSeries",3,0},
     {0x1B1C,0x2B2A,L"Corsair Sabre v2 Pro",L"Corsair",4,0},
     {0x1B1C,0x2B34,L"Corsair Sabre v2 Pro MG",L"Corsair",4,0},
-    {0x03F0,0x028E,L"HyperX Pulsefire Haste Wireless",L"HyperX",0,0},
+    {0x03F0,0x028E,L"HyperX Pulsefire Haste Wireless",L"HyperX",6,0},
+    {0x03F0,0x048E,L"HyperX Pulsefire Haste Wireless",L"HyperX",6,0},
     {0x03F0,0x0D97,L"HyperX Pulsefire Haste 2 Wireless",L"HyperX",0,0},
-    {0x258A,0x2022,L"Glorious Model O Wireless",L"Glorious",0,1},
-    {0x258A,0x2023,L"Glorious Model D Wireless",L"Glorious",0,1},
+    {0x258A,0x2022,L"Glorious Model O Wireless",L"Glorious",7,1},
+    {0x258A,0x2023,L"Glorious Model D Wireless",L"Glorious",7,1},
     {0x3554,0xF507,L"Pulsar X2 V2",L"Pulsar",4,0},
     {0x3554,0xF509,L"Pulsar Xlite V3",L"Pulsar",4,0},
     {0x3554,0xF58A,L"VXE Dragonfly R1 Pro",L"VXE",4,0},
@@ -178,10 +208,40 @@ static const ModelInfo MODELS[] = {
     {0x3367,0x1970,L"Endgame Gear XM2w 4K",L"Endgame Gear",5,0},
     {0x3367,0x1982,L"Endgame Gear XM2w 4K",L"Endgame Gear",5,0},
     {0x361D,0x0100,L"Finalmouse UltralightX",L"Finalmouse",0,0},
-    {0x3434,0xD048,L"Keychron M5",L"Keychron",0,0},
+    {0x3434,0xD048,L"Keychron M5",L"Keychron",8,0},
     {0x2516,0x0169,L"Cooler Master MM731",L"Cooler Master",0,0},
     {0x0B05,0x1A72,L"ASUS ROG Gladius III Wireless",L"ASUS ROG",0,1},
     {0x0B05,0x1A94,L"ASUS ROG Harpe Ace Aim Lab",L"ASUS ROG",0,0},
+    {0x3434,0xD049,L"Keychron M6 8K",L"Keychron",8,0},
+    {0x3434,0xD06D,L"Keychron G4",L"Keychron",8,0},
+    {0x3434,0xD028,L"Keychron Ultra-Link 8K",L"Keychron",8,0},
+    {0x373E,0x001E,L"LAMZU Maya X",L"Lamzu",7,0},
+    {0x373E,0x001C,L"LAMZU Maya X",L"Lamzu",7,0},
+    {0x25A7,0xFA7C,L"Redragon M913",L"Redragon",4,1},
+    {0x25A7,0xFA70,L"AJAZZ AJ199",L"Ajazz",4,0},
+    {0x046D,0xC547,L"Logitech G Pro X Superlight 2",L"Logitech",2,0},
+    {0x046D,0xC09B,L"Logitech G Pro Wireless",L"Logitech",2,0},
+    {0x046D,0x4079,L"Logitech G Pro X Superlight",L"Logitech",2,0},
+    {0x046D,0xC539,L"Logitech G502 X Plus",L"Logitech",2,1},
+    {0x046D,0xC08B,L"Logitech G502 HERO",L"Logitech",2,1},
+    {0x046D,0xC53F,L"Logitech G305",L"Logitech",2,0},
+    {0x046D,0x4069,L"Logitech MX Master 3S",L"Logitech",2,0},
+    {0x046D,0xB034,L"Logitech MX Master 3S",L"Logitech",2,0},
+    {0x1532,0x009A,L"Razer DeathAdder V3 HyperSpeed",L"Razer",1,0},
+    {0x1532,0x00B9,L"Razer Basilisk V3 X HyperSpeed",L"Razer",1,1},
+    {0x1532,0x0084,L"Razer Naga Pro",L"Razer",1,1},
+    {0x1532,0x007B,L"Razer Viper Ultimate",L"Razer",1,1},
+    {0x1532,0x007C,L"Razer Viper Ultimate",L"Razer",1,1},
+    {0x1B1C,0x1BA8,L"Corsair M65 RGB Ultra Wireless",L"Corsair",0,1},
+    {0x1B1C,0x1B83,L"Corsair Dark Core RGB Pro",L"Corsair",0,1},
+    {0x0B05,0x1A18,L"ASUS ROG Keris Wireless",L"ASUS ROG",0,1},
+    {0x0B05,0x1B0A,L"ASUS ROG Harpe Ace Extreme",L"ASUS ROG",0,0},
+    {0x1462,0x1603,L"MSI Clutch GM41 Lightweight Wireless",L"MSI",0,1},
+    {0x2516,0x0168,L"Cooler Master MM731",L"Cooler Master",0,0},
+    {0x1E7D,0x2E4B,L"Roccat Kone Pro Air",L"Roccat",0,1},
+    {0x1E7D,0x2E4E,L"Roccat Kone XP Air",L"Roccat",0,1},
+    {0x361D,0x0101,L"Finalmouse UltralightX",L"Finalmouse",0,0},
+    {0x3367,0x1964,L"Endgame Gear OP1we",L"Endgame Gear",0,0},
     {0,0,NULL,NULL,0,0}
 };
 static const ModelInfo *modelInfo(int vid, int pid) {
@@ -595,6 +655,65 @@ static Device *addVendor(VendorCtx *ctx, const WCHAR *name, const WCHAR *brand,
     g_diagVendor++;
     return d;
 }
+
+// Read input reports until one matches want0/want1 (or timeout).
+static int readInputMatching(HANDLE h, BYTE *in, int inCap, int timeoutMs,
+                             int want0, int want1) {
+    OVERLAPPED ov; memset(&ov, 0, sizeof(ov));
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ov.hEvent) return 0;
+    DWORD deadline = GetTickCount() + timeoutMs;
+    int got = 0;
+    while ((int)(deadline - GetTickCount()) > 0) {
+        ResetEvent(ov.hEvent);
+        DWORD read = 0;
+        if (!ReadFile(h, in, inCap, &read, &ov)) {
+            if (GetLastError() != ERROR_IO_PENDING) break;
+            DWORD wait = deadline - GetTickCount();
+            if (WaitForSingleObject(ov.hEvent, wait) != WAIT_OBJECT_0) {
+                CancelIo(h); break;
+            }
+            if (!GetOverlappedResult(h, &ov, &read, FALSE)) break;
+        }
+        if (read >= 2 && in[0] == want0 && (want1 < 0 || in[1] == want1)) {
+            got = (int)read; break;
+        }
+    }
+    CloseHandle(ov.hEvent);
+    return got;
+}
+// Compx v2: feature request 0x08, input reply 0x09 (25A7 receivers).
+static int compxFeatureQuery(HMODULE hid, HANDLE h, BYTE cmd, BYTE *in, int inCap) {
+    PFN_HidFeature setF = (PFN_HidFeature)GetProcAddress(hid, "HidD_SetFeature");
+    if (!setF) return 0;
+    BYTE out[17]; memset(out, 0, sizeof(out));
+    out[0] = 0x08; out[1] = cmd; out[16] = compxChecksum(out, 17);
+    if (!setF(h, out, sizeof(out))) return 0;
+    return readInputMatching(h, in, inCap, 600, 0x09, cmd);
+}
+// Sinowealth family battery: feature ..02 02 00 83, poll for A1/A2 reply.
+static int sinowealthBattery(HMODULE hid, HANDLE h, int *charging) {
+    PFN_HidFeature setF = (PFN_HidFeature)GetProcAddress(hid, "HidD_SetFeature");
+    PFN_HidFeature getF = (PFN_HidFeature)GetProcAddress(hid, "HidD_GetFeature");
+    if (!setF || !getF) return -1;
+    BYTE req[65]; memset(req, 0, sizeof(req));
+    req[3] = 0x02; req[4] = 0x02; req[6] = 0x83;
+    if (!setF(h, req, sizeof(req))) return -1;
+    for (int i = 0; i < 6; i++) {
+        Sleep(60);
+        BYTE buf[65]; memset(buf, 0, sizeof(buf));
+        if (!getF(h, buf, sizeof(buf))) return -1;
+        int pct = -1, chg = -1;
+        if (decodeSinowealthBattery(buf, sizeof(buf), &pct, &chg)) {
+            *charging = chg; return pct;
+        }
+    }
+    return -1;
+}
+static int vidInList(int vid, const int *list) {
+    for (int i = 0; list[i]; i++) if (list[i] == vid) return 1;
+    return 0;
+}
 static int vendorScanCb(const WCHAR *path, HDEVINFO set, SP_DEVINFO_DATA *dev, void *ctx_) {
     VendorCtx *ctx = (VendorCtx *)ctx_;
     int vid = 0, pid = 0;
@@ -602,11 +721,20 @@ static int vendorScanCb(const WCHAR *path, HDEVINFO set, SP_DEVINFO_DATA *dev, v
     const ModelInfo *mi = modelInfo(vid, pid);
     int isLogi = vid == 0x046D;
     int isSteel = vid == 0x1038 && mi && mi->proto == PROTO_STEELSERIES;
+    static const int compxVids[] = {0x3554,0x373B,0x3710,0x391D,0x379A,0x25A7,
+        0x320F,0x260D,0x1A2C,0x0C45,0x248A,0x249A,0x363C,0xA8A5,0x2FE5,0x395A,
+        0x372E,0x3734,0x3556,0x3F39,0x3954,0x3A60,0x391E,0x25A2,0x320E,0x30FA,
+        0x2E3C,0x1D57,0x5253,0};
     int isCompx = (mi && mi->proto == PROTO_COMPX) ||
-        ((vid == 0x3554 || vid == 0x373B || vid == 0x3710 ||
-          vid == 0x391D || vid == 0x379A) && pid != 0xFA09);
+        (vidInList(vid, compxVids) && pid != 0xFA09);
     int isEndgame = vid == 0x3367 && mi && mi->proto == PROTO_ENDGAME;
-    if (!isLogi && !isSteel && !isCompx && !isEndgame) return 0;
+    int isHyperX = vid == 0x03F0 && (pid == 0x028E || pid == 0x048E);
+    static const int sinoVids[] = {0x258A,0x36A7,0x33E4,0x3770,0x373E,0x37B0,
+        0x3730,0x374A,0};
+    int isSino = (mi && mi->proto == PROTO_SINOWEALTH) || vidInList(vid, sinoVids);
+    int isKeychron = vid == 0x3434 || vid == 0x362D;
+    if (!isLogi && !isSteel && !isCompx && !isEndgame && !isHyperX &&
+        !isSino && !isKeychron) return 0;
     HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                            OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
@@ -662,6 +790,16 @@ static int vendorScanCb(const WCHAR *path, HDEVINFO set, SP_DEVINFO_DATA *dev, v
         n = hidExchange(h, out, 17, in, sizeof(in), 500, 0x08, 0x04);
         int charging = -1;
         int pct = decodeCompxBattery(in, n, &charging);
+        if (pct < 0) { // Compx v2 feature/input variant (25A7 receivers)
+            BYTE in2[17];
+            int n2 = compxFeatureQuery(ctx->hid, h, 0x03, in2, sizeof(in2));
+            int on2 = 0;
+            if (n2) decodeCompxOnlineV2(in2, n2, &on2);
+            n2 = compxFeatureQuery(ctx->hid, h, 0x04, in2, sizeof(in2));
+            int pct2 = -1, chg2 = -1;
+            if (n2 && decodeCompxBatteryV2(in2, n2, &pct2, &chg2) &&
+                (on2 || pct2 > 0)) { pct = pct2; charging = chg2; online = 1; }
+        }
         if (pct >= 0 && (online || pct > 0)) {
             WCHAR name[128];
             if (mi) copyW(name, 128, mi->name);
@@ -692,6 +830,46 @@ static int vendorScanCb(const WCHAR *path, HDEVINFO set, SP_DEVINFO_DATA *dev, v
         }
         addVendor(ctx, mi->name, mi->brand, vid, pid, pct,
                   pid == 0x1982 ? 1 : -1, PROTO_ENDGAME, 0);
+    } else if (isHyperX && caps.usagePage == 0xFF00 && caps.usage == 0x0001 &&
+               !seenBefore(ctx, vid, pid, 0)) {
+        BYTE out[65]; memset(out, 0, sizeof(out)); out[1] = 0x51;
+        BYTE in[65];
+        int n = hidExchange(h, out, 65, in, sizeof(in), 600, 0x51, -1);
+        if (!n) n = hidExchange(h, out, 65, in, sizeof(in), 600, 0x00, 0x51);
+        int pct = -1, charging = -1;
+        if (n && decodeHyperXBattery(in, n, &pct, &charging))
+            addVendor(ctx, mi ? mi->name : L"HyperX Pulsefire Haste Wireless",
+                      L"HyperX", vid, pid, pct, charging, PROTO_HYPERX, 0);
+    } else if (isSino && caps.usagePage == 0xFFFF &&
+               !seenBefore(ctx, vid, pid, 0)) {
+        int charging = -1;
+        int pct = sinowealthBattery(ctx->hid, h, &charging);
+        if (pct >= 0) {
+            WCHAR name[128];
+            if (mi) copyW(name, 128, mi->name);
+            else if (meaningfulName(friendly)) copyW(name, 128, friendly);
+            else {
+                const WCHAR *b = brandFromVid(vid);
+                _snwprintf(name, 128, L"%s Mouse", b ? b : L"Sinowealth");
+            }
+            addVendor(ctx, name, mi ? mi->brand : brandFromVid(vid),
+                      vid, pid, pct, charging, PROTO_SINOWEALTH, 0);
+        }
+    } else if (isKeychron && caps.usagePage == 0xFFC1 && caps.usage == 0x0001 &&
+               !seenBefore(ctx, vid, pid, 0)) {
+        BYTE out[64]; memset(out, 0, sizeof(out));
+        out[0] = 0xB3; out[1] = 0x06;
+        BYTE in[64];
+        int n = hidExchange(h, out, 64, in, sizeof(in), 600, 0xB4, 0x06);
+        int pct = -1, charging = -1;
+        if (n && decodeKeychronBattery(in, n, &pct, &charging)) {
+            WCHAR name[128];
+            if (mi) copyW(name, 128, mi->name);
+            else if (meaningfulName(friendly)) copyW(name, 128, friendly);
+            else copyW(name, 128, L"Keychron Mouse");
+            addVendor(ctx, name, mi ? mi->brand : brandFromVid(vid),
+                      vid, pid, pct, charging, PROTO_KEYCHRON, 0);
+        }
     }
     CloseHandle(h);
     return 0;
@@ -763,12 +941,97 @@ static void scanGeneric(Device *list, int *count) {
     enumHid(genericScanCb, &ctx);
     FreeLibrary(hid);
 }
+
+// Standard HID battery (Battery Strength 0x06:0x20 / Battery System 0x85):
+// read-only GET_REPORT through HidP_GetUsageValue. Only for devices that
+// look like mice (known brand/model or mouse name); never UPS/digitizers.
+typedef LONG (WINAPI *PFN_HidUsageValue)(int, USHORT, USHORT, USHORT,
+                                         ULONG *, void *, char *, ULONG);
+static int hidBatteryCb(const WCHAR *path, HDEVINFO set, SP_DEVINFO_DATA *dev,
+                        void *ctx_) {
+    GenericCtx *ctx = (GenericCtx *)ctx_;
+    int vid = 0, pid = 0;
+    if (!parseVidPid(path, &vid, &pid)) return 0;
+    for (int j = 0; j < *ctx->count; j++) {
+        int ep = (int)wcstoul(ctx->list[j].pid, NULL, 16);
+        if (ctx->list[j].vid == vid && ep == pid &&
+            ctx->list[j].percent >= 0) return 0; // vendor read already won
+    }
+    HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    HidCaps2 caps;
+    int pct = -1;
+    WCHAR friendly[128] = L"", product[128] = L"";
+    getPropString(set, dev, &KEY_FRIENDLY, friendly, 128);
+    PFN_HidStr getProduct = (PFN_HidStr)GetProcAddress(ctx->hid, "HidD_GetProductString");
+    if (getProduct) getProduct(h, product, sizeof(product));
+    const ModelInfo *mi = modelInfo(vid, pid);
+    int mouseLike = mi || brandFromVid(vid) ||
+        looksMouse(product[0] ? product : friendly);
+    if (mouseLike && hidCaps2(ctx->hid, h, &caps) &&
+        (caps.usagePage == 0x85 ||
+         (caps.usagePage == 0x06 && caps.usage == 0x20))) {
+        PFN_HidPreparsed getP = (PFN_HidPreparsed)GetProcAddress(ctx->hid, "HidD_GetPreparsedData");
+        PFN_HidFreePreparsed freeP = (PFN_HidFreePreparsed)GetProcAddress(ctx->hid, "HidD_FreePreparsedData");
+        PFN_HidUsageValue getVal = (PFN_HidUsageValue)GetProcAddress(ctx->hid, "HidP_GetUsageValue");
+        PFN_HidFeature getF = (PFN_HidFeature)GetProcAddress(ctx->hid, "HidD_GetFeature");
+        PFN_HidFeature getI = (PFN_HidFeature)GetProcAddress(ctx->hid, "HidD_GetInputReport");
+        void *pre = NULL;
+        if (getP && freeP && getVal && getP(h, &pre) && pre) {
+            static const USHORT pages[2] = {0x06, 0x85};
+            for (int t = 0; t < 2 && pct < 0; t++) {
+                int len = t == 0 ? caps.featLen : caps.inLen;
+                PFN_HidFeature getter = t == 0 ? getF : getI;
+                if (!getter || len <= 0 || len > 256) continue;
+                BYTE buf[256]; memset(buf, 0, sizeof(buf));
+                if (!getter(h, buf, len)) continue;
+                for (int pg = 0; pg < 2 && pct < 0; pg++) {
+                    ULONG val = 0;
+                    LONG st = getVal(t == 0 ? 2 : 0, pages[pg], 0, 0x20,
+                                     &val, pre, (char *)buf, len);
+                    if (st == 0x110000 && val <= 100) pct = (int)val;
+                }
+            }
+            freeP(pre);
+        }
+    }
+    CloseHandle(h);
+    if (pct < 0) return 0;
+    WCHAR disp[128];
+    if (mi) copyW(disp, 128, mi->name);
+    else if (meaningfulName(product)) copyW(disp, 128, product);
+    else if (meaningfulName(friendly)) copyW(disp, 128, friendly);
+    else {
+        const WCHAR *b = brandFromVid(vid);
+        _snwprintf(disp, 128, L"%s %s", b ? b : L"HID", tr(L"ماوس", L"Mouse"));
+    }
+    Device *d = addDevice(ctx->list, ctx->count, disp);
+    if (!d) return 0;
+    d->vid = vid; _snwprintf(d->pid, 8, L"%04x", pid);
+    const WCHAR *brand = mi ? mi->brand : brandFromVid(vid);
+    if (brand) copyW(d->brand, 40, brand);
+    d->percent = pct; d->source = 4; d->connected = 1;
+    if (!d->protocol) d->protocol = PROTO_HID_BATTERY;
+    if (d->controlState < 1) d->controlState = 1;
+    g_diagVendor++;
+    return 0;
+}
+static void scanHidBattery(Device *list, int *count) {
+    HMODULE hid = LoadLibraryW(L"hid.dll");
+    if (!hid) return;
+    GenericCtx ctx = { list, count, hid };
+    enumHid(hidBatteryCb, &ctx);
+    FreeLibrary(hid);
+}
 static void scanAll(Device *fresh, int *n) {
     *n = 0;
     g_diagHid = g_diagVendor = g_diagBt = 0;
     scanBluetooth(fresh, n);
     scanRazer(fresh, n);
     scanVendor(fresh, n);
+    scanHidBattery(fresh, n);
     scanGeneric(fresh, n);
     g_lastScanTick = GetTickCount();
 }
@@ -800,6 +1063,7 @@ static void loadSettings(void) {
     g_langSetting = (int)regDword(k, L"Language", 0) % 3;
     g_minTray = regDword(k, L"MinimizeTray", 1) ? 1 : 0;
     g_startMin = regDword(k, L"StartMinimized", 0) ? 1 : 0;
+    g_autoUpdate = regDword(k, L"AutoUpdateCheck", 1) ? 1 : 0;
     RegCloseKey(k);
 }
 static void saveSettings(void) {
@@ -814,6 +1078,7 @@ static void saveSettings(void) {
     regSetDword(k, L"Language", g_langSetting);
     regSetDword(k, L"MinimizeTray", g_minTray);
     regSetDword(k, L"StartMinimized", g_startMin);
+    regSetDword(k, L"AutoUpdateCheck", g_autoUpdate);
     RegCloseKey(k);
 }
 static void deviceKeyPath(Device *d, WCHAR *out, size_t cap) {
@@ -1303,8 +1568,21 @@ static void writePolling(int hz) {
     mouseAsync(g_sel, 1, 0x00, 0x05, 1, &pc,
                tr(L"معدل الاستجابة", L"Polling rate"), 1, hz);
 }
-// ---------- update check (GitHub Releases, user-triggered) ----------
-static WCHAR g_updateMsg[200] = L"";
+// ---------- auto-update (GitHub Releases, verified, consent-based) ----------
+// Flow: check at startup (if enabled) or by button -> user taps download ->
+// download with progress -> SHA256 verified against published SHA256SUMS.txt
+// -> user confirms install -> self-replace with rollback -> restart.
+// No silent download, no execution without a matching checksum.
+enum { UPD_IDLE, UPD_CHECKING, UPD_AVAILABLE, UPD_DOWNLOADING, UPD_READY,
+       UPD_LATEST, UPD_ERROR };
+static WCHAR g_updateMsg[240] = L"";
+static volatile LONG g_updBusy = 0;
+static int g_updState = UPD_IDLE, g_updProgress = 0, g_updPrompted = 0;
+static WCHAR g_updTag[64] = L"", g_updPath[MAX_PATH] = L"";
+static char g_updExeUrl[1024] = "", g_updSumsUrl[1024] = "";
+static void updNotify(void) {
+    if (g_hwnd) PostMessageW(g_hwnd, WM_UPDATE_DONE, 0, 0);
+}
 static char *httpGet(const WCHAR *url, DWORD *outLen) {
     HINTERNET net = InternetOpenW(L"NITE GEAR", INTERNET_OPEN_TYPE_PRECONFIG,
                                   NULL, NULL, 0);
@@ -1312,7 +1590,7 @@ static char *httpGet(const WCHAR *url, DWORD *outLen) {
     HINTERNET req = InternetOpenUrlW(net, url, NULL, 0,
         INTERNET_FLAG_RELOAD | INTERNET_FLAG_SECURE, 0);
     if (!req) { InternetCloseHandle(net); return NULL; }
-    DWORD cap = 262144, len = 0;
+    DWORD cap = 524288, len = 0;
     char *buf = (char *)malloc(cap);
     if (!buf) { InternetCloseHandle(req); InternetCloseHandle(net); return NULL; }
     DWORD read = 0;
@@ -1323,57 +1601,178 @@ static char *httpGet(const WCHAR *url, DWORD *outLen) {
     if (outLen) *outLen = len;
     return buf;
 }
-static int versionNewer(const char *tag) {
-    int a = 0, b = 0, c = 0;
-    while (*tag && (*tag < '0' || *tag > '9')) tag++;
-    sscanf(tag, "%d.%d.%d", &a, &b, &c);
-    int ca = 0, cb = 0, cc = 0;
-    char cur[32];
-    WideCharToMultiByte(CP_UTF8, 0, NG_VERSION, -1, cur, sizeof(cur), NULL, NULL);
-    sscanf(cur, "%d.%d.%d", &ca, &cb, &cc);
-    if (a != ca) return a > ca;
-    if (b != cb) return b > cb;
-    return c > cc;
-}
-static DWORD WINAPI updateThread(LPVOID arg) {
+static DWORD WINAPI updateCheckThread(LPVOID arg) {
     (void)arg;
     WCHAR url[256];
     _snwprintf(url, 256, L"https://api.github.com/repos/%s/releases/latest", NG_REPO);
     char *json = httpGet(url, NULL);
     if (!json) {
-        copyW(g_updateMsg, 200, tr(L"ما قدر يتحقق من التحديث، شيّك اتصالك",
+        g_updState = UPD_ERROR;
+        copyW(g_updateMsg, 240, tr(L"ما قدر يتحقق من التحديث، شيّك اتصالك",
                                    L"Could not check for updates; check connection"));
     } else {
-        char *tag = strstr(json, "\"tag_name\"");
-        char tagVal[64] = "";
-        if (tag) {
-            char *q1 = strchr(tag + 10, '"');
-            if (q1) {
-                char *q2 = strchr(q1 + 1, '"');
-                if (q2 && q2 - q1 < 60) {
-                    memcpy(tagVal, q1 + 1, q2 - q1 - 1);
-                    tagVal[q2 - q1 - 1] = 0;
-                }
+        char tag[64] = "", cur[32] = "";
+        WideCharToMultiByte(CP_UTF8, 0, NG_VERSION, -1, cur, sizeof(cur), NULL, NULL);
+        ngJsonString(json, "tag_name", tag, sizeof(tag));
+        if (tag[0] && ngVersionNewer(tag, cur)) {
+            MultiByteToWideChar(CP_UTF8, 0, tag, -1, g_updTag, 64);
+            int okExe = ngAssetUrl(json, "NITE-GEAR.exe", g_updExeUrl, sizeof(g_updExeUrl));
+            int okSums = ngAssetUrl(json, "SHA256SUMS.txt", g_updSumsUrl, sizeof(g_updSumsUrl));
+            if (okExe && okSums) {
+                g_updState = UPD_AVAILABLE;
+                _snwprintf(g_updateMsg, 240,
+                    tr(L"تحديث %s جاهز، اضغط للتنزيل والتحقق",
+                       L"Update %s ready; tap to download & verify"), g_updTag);
+            } else {
+                g_updState = UPD_ERROR;
+                _snwprintf(g_updateMsg, 240,
+                    tr(L"تحديث %s موجود لكن أصوله ناقصة، افتح صفحة الإصدارات",
+                       L"Update %s exists but assets missing; open releases"), g_updTag);
             }
+        } else {
+            g_updState = UPD_LATEST;
+            copyW(g_updateMsg, 240, tr(L"أنت على أحدث نسخة",
+                                       L"You are on the latest version"));
         }
-        if (tagVal[0] && versionNewer(tagVal)) {
-            WCHAR wtag[64];
-            MultiByteToWideChar(CP_UTF8, 0, tagVal, -1, wtag, 64);
-            _snwprintf(g_updateMsg, 200,
-                       tr(L"فيه تحديث %s، افتح صفحة الإصدارات للتحميل",
-                          L"Update %s available; open releases to download"), wtag);
-        } else copyW(g_updateMsg, 200, tr(L"أنت على أحدث نسخة",
-                                          L"You are on the latest version"));
         free(json);
     }
-    if (g_hwnd) PostMessageW(g_hwnd, WM_UPDATE_DONE, 0, 0);
+    InterlockedExchange(&g_updBusy, 0);
+    updNotify();
     return 0;
 }
 static void checkUpdate(void) {
-    copyW(g_updateMsg, 200, tr(L"جارٍ التحقق...", L"Checking..."));
-    HANDLE t = CreateThread(NULL, 0, updateThread, NULL, 0, NULL);
+    if (InterlockedCompareExchange(&g_updBusy, 1, 0) != 0) return;
+    g_updState = UPD_CHECKING;
+    copyW(g_updateMsg, 240, tr(L"جارٍ التحقق من التحديث...",
+                               L"Checking for updates..."));
+    HANDLE t = CreateThread(NULL, 0, updateCheckThread, NULL, 0, NULL);
     if (t) CloseHandle(t);
+    else { InterlockedExchange(&g_updBusy, 0); g_updState = UPD_ERROR; }
     if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+}
+static int hashFileSha256(const WCHAR *path, char outHex[65]) {
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                           OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    NgSha256 sha; ngShaInit(&sha);
+    BYTE buf[65536]; DWORD read = 0;
+    while (ReadFile(f, buf, sizeof(buf), &read, NULL) && read)
+        ngShaUpdate(&sha, buf, read);
+    CloseHandle(f);
+    ngShaFinalHex(&sha, outHex);
+    return 1;
+}
+static DWORD WINAPI updateDownloadThread(LPVOID arg) {
+    (void)arg;
+    g_updState = UPD_DOWNLOADING; g_updProgress = 0; g_updPrompted = 0;
+    WCHAR tmpDir[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmpDir);
+    _snwprintf(g_updPath, MAX_PATH, L"%sNITE-GEAR-update-%s.exe", tmpDir, g_updTag);
+    WCHAR wurl[1024];
+    MultiByteToWideChar(CP_UTF8, 0, g_updExeUrl, -1, wurl, 1024);
+    HINTERNET net = InternetOpenW(L"NITE GEAR", INTERNET_OPEN_TYPE_PRECONFIG,
+                                  NULL, NULL, 0);
+    HINTERNET req = net ? InternetOpenUrlW(net, wurl, NULL, 0,
+        INTERNET_FLAG_RELOAD | INTERNET_FLAG_SECURE, 0) : NULL;
+    HANDLE f = req ? CreateFileW(g_updPath, GENERIC_WRITE, 0, NULL,
+                                 CREATE_ALWAYS, 0, NULL) : INVALID_HANDLE_VALUE;
+    int ok = 0;
+    if (req && f != INVALID_HANDLE_VALUE) {
+        DWORD total = 0, sz = sizeof(total), done = 0, read = 0;
+        HttpQueryInfoW(req, HTTP_QUERY_CONTENT_LENGTH | HTTP_QUERY_FLAG_NUMBER,
+                       &total, &sz, NULL);
+        BYTE buf[65536];
+        ok = 1;
+        while (InternetReadFile(req, buf, sizeof(buf), &read) && read) {
+            DWORD written = 0;
+            if (!WriteFile(f, buf, read, &written, NULL) || written != read) {
+                ok = 0; break;
+            }
+            done += read;
+            if (total) {
+                int pct = (int)((unsigned long long)done * 100 / total);
+                if (pct != g_updProgress) { g_updProgress = pct; updNotify(); }
+            }
+        }
+        if (total && done != total) ok = 0;
+    }
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    if (req) InternetCloseHandle(req);
+    if (net) InternetCloseHandle(net);
+    if (!ok) {
+        DeleteFileW(g_updPath);
+        g_updState = UPD_ERROR;
+        copyW(g_updateMsg, 240, tr(L"فشل تنزيل التحديث، جرّب مرة ثانية",
+                                   L"Update download failed; try again"));
+        InterlockedExchange(&g_updBusy, 0); updNotify(); return 0;
+    }
+    // verify against published checksums before offering install
+    WCHAR wsums[1024];
+    MultiByteToWideChar(CP_UTF8, 0, g_updSumsUrl, -1, wsums, 1024);
+    char *sums = httpGet(wsums, NULL);
+    char want[65] = "", got[65] = "";
+    int verified = sums && ngSumsLookup(sums, "NITE-GEAR.exe", want) &&
+                   hashFileSha256(g_updPath, got) && strcmp(want, got) == 0;
+    if (sums) free(sums);
+    if (!verified) {
+        DeleteFileW(g_updPath);
+        g_updState = UPD_ERROR;
+        copyW(g_updateMsg, 240,
+            tr(L"بصمة التحديث ما تطابقت، انحذف الملف وما تنفذ شيء",
+               L"Checksum mismatch; file deleted, nothing executed"));
+        InterlockedExchange(&g_updBusy, 0); updNotify(); return 0;
+    }
+    g_updProgress = 100;
+    g_updState = UPD_READY;
+    _snwprintf(g_updateMsg, 240,
+        tr(L"تحديث %s اننزل وتحققت بصمته، جاهز للتثبيت",
+           L"Update %s downloaded and checksum-verified"), g_updTag);
+    InterlockedExchange(&g_updBusy, 0);
+    updNotify();
+    return 0;
+}
+static void downloadUpdate(void) {
+    if (g_updState != UPD_AVAILABLE) return;
+    if (InterlockedCompareExchange(&g_updBusy, 1, 0) != 0) return;
+    HANDLE t = CreateThread(NULL, 0, updateDownloadThread, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+    else InterlockedExchange(&g_updBusy, 0);
+    if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+}
+// Self-replace with rollback: current -> .old, verified file -> current,
+// launch new build, exit. Any failure restores the old executable.
+static void installUpdate(void) {
+    if (g_updState != UPD_READY) return;
+    WCHAR exe[MAX_PATH], old[MAX_PATH];
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    _snwprintf(old, MAX_PATH, L"%s.old", exe);
+    DeleteFileW(old);
+    if (!MoveFileExW(exe, old, MOVEFILE_REPLACE_EXISTING)) {
+        _snwprintf(g_updateMsg, 240,
+            tr(L"ما قدر يستبدل الملف الحالي، الملف المتحقق منه في: %s",
+               L"Could not replace current file; verified file at: %s"), g_updPath);
+        g_updState = UPD_ERROR;
+        if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+        return;
+    }
+    if (!CopyFileW(g_updPath, exe, FALSE)) {
+        MoveFileExW(old, exe, MOVEFILE_REPLACE_EXISTING); // rollback
+        copyW(g_updateMsg, 240,
+            tr(L"فشل التثبيت ورجعنا للنسخة الحالية",
+               L"Install failed; rolled back to current version"));
+        g_updState = UPD_ERROR;
+        if (g_hwnd) InvalidateRect(g_hwnd, NULL, FALSE);
+        return;
+    }
+    DeleteFileW(g_updPath);
+    ShellExecuteW(NULL, L"open", exe, L"--updated", NULL, SW_SHOWNORMAL);
+    PostQuitMessage(0);
+}
+static void cleanupOldBuild(void) {
+    WCHAR exe[MAX_PATH], old[MAX_PATH];
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    _snwprintf(old, MAX_PATH, L"%s.old", exe);
+    DeleteFileW(old); // best effort; previous build may still be exiting
 }
 
 // ---------- UI: NITE GEAR identity, GDI, capability-based ----------
@@ -1410,7 +1809,7 @@ enum {
     HIT_PROFILE_APPLY, HIT_PROFILE_EXPORT, HIT_PROFILE_IMPORT, HIT_PROFILE_RENAME,
     HIT_COPY_REPORT, HIT_LANG, HIT_AUTOSTART, HIT_MIN_TRAY, HIT_START_MIN,
     HIT_QUIET_FS, HIT_REFRESH_SEC, HIT_UPDATE, HIT_OPEN_RELEASES,
-    HIT_EXPORT_LOG, HIT_RESET_SETTINGS, HIT_EXPORT_HISTORY
+    HIT_EXPORT_LOG, HIT_RESET_SETTINGS, HIT_EXPORT_HISTORY, HIT_AUTO_UPDATE
 };
 static void addHit(RECT r, int id, int arg, int enabled) {
     if (g_hitCount >= MAX_HITS) return;
@@ -1547,8 +1946,11 @@ static const WCHAR *supportText(Device *d) {
                                         L"Level 3: write-verified control");
     if (d->controlState == 2) return tr(L"مستوى 2: تحكم مقروء من الجهاز",
                                         L"Level 2: control read from device");
-    if (d->controlState == 1) return tr(L"مستوى 1: بطارية ومراقبة",
-                                        L"Level 1: battery & monitoring");
+    if (d->controlState == 1)
+        return d->protocol == PROTO_RAZER
+            ? tr(L"مستوى 1: بطارية ومراقبة", L"Level 1: battery & monitoring")
+            : tr(L"مستوى 1: بطارية (بانتظار اختبار عتاد)",
+                 L"Level 1: battery (awaiting hardware test)");
     return tr(L"مستوى 1: تعرّف واتصال فقط", L"Level 1: detection only");
 }
 static const WCHAR *connText(Device *d) {
@@ -1569,6 +1971,11 @@ static const WCHAR *protoText(Device *d) {
     case PROTO_STEELSERIES: return L"SteelSeries";
     case PROTO_COMPX: return tr(L"عائلة Compx الصينية", L"Compx family");
     case PROTO_ENDGAME: return L"Endgame Gear";
+    case PROTO_HYPERX: return L"HyperX";
+    case PROTO_SINOWEALTH: return tr(L"عائلة Sinowealth", L"Sinowealth family");
+    case PROTO_KEYCHRON: return L"Keychron";
+    case PROTO_HID_BATTERY: return tr(L"بطارية HID قياسية", L"Standard HID battery");
+    case PROTO_BLUETOOTH: return L"Bluetooth";
     default: return tr(L"HID عام (قراءة فقط)", L"Generic HID (read-only)");
     }
 }
@@ -2183,7 +2590,7 @@ static void paintSettings(Layout *L) {
     sectionTitle(L, sectionName(SEC_SETTINGS),
                  tr(L"خصوصية افتراضية: بلا حساب وبلا تتبع.",
                     L"Privacy by default: no account, no telemetry."));
-    RECT card = rowRect(L, 430);
+    RECT card = rowRect(L, 482);
     drawCard(L->dc, card);
     int y = card.top + S(14);
     #define SETROW(h) (RECT){card.left + S(20), y, card.right - S(20), y + S(h)}; y += S(h) + S(8)
@@ -2211,12 +2618,29 @@ static void paintSettings(Layout *L) {
                g_refreshSec, tr(L"ثانية", L"seconds"));
     drawButton(L->dc, r6, rs, HIT_REFRESH_SEC, 0, 1, 0);
     RECT r7 = SETROW(44);
-    WCHAR up[220];
-    _snwprintf(up, 220, L"%s %s%s%s", tr(L"التحديث", L"Update"), NG_VERSION,
-               g_updateMsg[0] ? L" — " : L"", g_updateMsg);
-    drawButton(L->dc, r7, up, HIT_UPDATE, 0, 1, 0);
+    drawToggle(L->dc, r7, tr(L"فحص التحديث تلقائيًا عند التشغيل",
+                             L"Check for updates automatically at startup"),
+               g_autoUpdate, HIT_AUTO_UPDATE, 1);
     RECT r8 = SETROW(44);
-    drawButton(L->dc, r8, tr(L"فتح صفحة الإصدارات", L"Open releases page"),
+    WCHAR up[260];
+    if (g_updState == UPD_DOWNLOADING)
+        _snwprintf(up, 260, tr(L"جارٍ تنزيل التحديث %s... %d%%",
+                               L"Downloading update %s... %d%%"),
+                   g_updTag, g_updProgress);
+    else if (g_updState == UPD_AVAILABLE)
+        _snwprintf(up, 260, tr(L"تنزيل تحديث %s والتحقق منه",
+                               L"Download & verify update %s"), g_updTag);
+    else if (g_updState == UPD_READY)
+        _snwprintf(up, 260, tr(L"تثبيت تحديث %s وإعادة التشغيل",
+                               L"Install update %s & restart"), g_updTag);
+    else
+        _snwprintf(up, 260, L"%s %s%s%s", tr(L"التحديث", L"Update"), NG_VERSION,
+                   g_updateMsg[0] ? L" — " : L"", g_updateMsg);
+    drawButton(L->dc, r8, up, HIT_UPDATE, 0,
+               g_updState != UPD_CHECKING && g_updState != UPD_DOWNLOADING,
+               g_updState == UPD_AVAILABLE || g_updState == UPD_READY);
+    RECT r9 = SETROW(44);
+    drawButton(L->dc, r9, tr(L"فتح صفحة الإصدارات", L"Open releases page"),
                HIT_OPEN_RELEASES, 0, 1, 0);
     #undef SETROW
     gap(L, 12);
@@ -2807,7 +3231,12 @@ static void handleHit(int id, int arg) {
         g_refreshSec = next; saveSettings();
         SetTimer(g_hwnd, ID_TIMER, g_refreshSec * 1000, NULL);
         break; }
-    case HIT_UPDATE: checkUpdate(); break;
+    case HIT_AUTO_UPDATE: g_autoUpdate = !g_autoUpdate; saveSettings(); break;
+    case HIT_UPDATE:
+        if (g_updState == UPD_AVAILABLE) downloadUpdate();
+        else if (g_updState == UPD_READY) installUpdate();
+        else checkUpdate();
+        break;
     case HIT_OPEN_RELEASES: {
         WCHAR url[200];
         _snwprintf(url, 200, L"https://github.com/%s/releases", NG_REPO);
@@ -2831,7 +3260,7 @@ static void handleHit(int id, int arg) {
         break; }
     case HIT_RESET_SETTINGS:
         g_notify = 1; g_warnThr = 20; g_critThr = 10; g_quietFs = 1;
-        g_refreshSec = 60; g_minTray = 1; g_startMin = 0;
+        g_refreshSec = 60; g_minTray = 1; g_startMin = 0; g_autoUpdate = 1;
         saveSettings();
         setStatus(tr(L"رجعت الإعدادات للافتراضي", L"Settings reset to default"));
         break;
@@ -2969,6 +3398,17 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_UPDATE_DONE:
         InvalidateRect(hwnd, NULL, FALSE);
+        if (g_updState == UPD_READY && !g_updPrompted && !g_preview) {
+            g_updPrompted = 1;
+            WCHAR q[300];
+            _snwprintf(q, 300,
+                tr(L"تحديث %s اننزل وتحققت بصمته SHA256. تثبّته الحين ويعيد التشغيل؟",
+                   L"Update %s downloaded and SHA256-verified. Install now and restart?"),
+                g_updTag);
+            if (MessageBoxW(hwnd, q, L"NITE GEAR",
+                            MB_YESNO | MB_ICONQUESTION) == IDYES)
+                installUpdate();
+        }
         return 0;
     case WM_TRAYICON:
         if (LOWORD(lp) == WM_LBUTTONDBLCLK || LOWORD(lp) == WM_LBUTTONUP) {
@@ -3143,7 +3583,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
     if (startTray || g_startMin) ShowWindow(hwnd, SW_HIDE);
     else ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
-    if (!g_preview) doRefresh();
+    if (!g_preview) {
+        cleanupOldBuild();
+        doRefresh();
+        if (g_autoUpdate) checkUpdate();
+    }
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);
