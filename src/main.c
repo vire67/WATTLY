@@ -57,6 +57,8 @@ typedef struct {
     int dpi, polling, idleSec, lowThr;
     int controlState; // 0 n/a, 1 detected, 2 read-ok, 3 write-verified
     int stages[5];    // editable DPI stages
+    int stageCount, activeStage, stagesFromMouse, hasBackup;
+    int bakDpi, bakPolling, bakIdle, bakLowThr, bakStages[5], bakActive;
     int protocol;     // 0 none, 1 Razer, 2 Logitech, 3 SteelSeries, 4 Compx
     int devIndex;     // Logitech HID++ device index
 } Device;
@@ -733,7 +735,7 @@ static int razerCmd(HANDLE h, PFN_HidFeature setF, PFN_HidFeature getF,
         if (resp[1] == 0x01) { Sleep(150); continue; }
         if (resp[1] != 0x02) return 0;
         if (resp[7] != cls || resp[8] != id) return 0;
-        if (respArgs) memcpy(respArgs, resp + 9, 16);
+        if (respArgs) memcpy(respArgs, resp + 9, 80);
         return 1;
     }
     return 0;
@@ -782,7 +784,7 @@ static int razerOpenPid(const WCHAR *pid, RazerConn *c) {
                             OPEN_EXISTING, 0, NULL);
         free(detail);
         if (h == INVALID_HANDLE_VALUE) continue;
-        BYTE args[16] = {0};
+        BYTE args[80] = {0};
         if (razerCmd(h, c->setF, c->getF, 0x07, 0x80, 2, NULL, args)) {
             c->h = h; found = 1; break;
         }
@@ -809,7 +811,7 @@ static void mouseReadAll(Device *d) {
                  L"Mouse did not answer; move it, close Synapse, retry"));
         return;
     }
-    BYTE a[16];
+    BYTE a[80];
     if (razerCmd(c.h, c.setF, c.getF, 0x04, 0x85, 7, NULL, a))
         d->dpi = (a[1] << 8) | a[2];
     if (razerCmd(c.h, c.setF, c.getF, 0x00, 0x85, 1, NULL, a))
@@ -819,6 +821,24 @@ static void mouseReadAll(Device *d) {
         d->idleSec = (a[0] << 8) | a[1];
     if (razerCmd(c.h, c.setF, c.getF, 0x07, 0x81, 1, NULL, a))
         d->lowThr = (a[0] * 100 + 127) / 255;
+    // DPI stages onboard (0x04/0x86): [varstore, active, then per stage
+    // id + x + y in 7-byte slots]. Only trust a plausible parse.
+    if (razerCmd(c.h, c.setF, c.getF, 0x04, 0x86, 0x50, NULL, a)) {
+        int active = a[1], vals[5] = {0}, cnt = 0, plausible = 1;
+        for (int i = 0; i < 5; i++) {
+            const BYTE *st = a + 2 + i * 7;
+            int x = (st[1] << 8) | st[2], y = (st[3] << 8) | st[4];
+            if (st[0] != i + 1 || x < 100 || x > 35000 || y < 100 ||
+                y > 35000) { plausible = 0; break; }
+            vals[i] = x; cnt++;
+        }
+        if (plausible && cnt == 5 && active >= 1 && active <= 5) {
+            for (int i = 0; i < 5; i++) d->stages[i] = vals[i];
+            d->stageCount = cnt;
+            d->activeStage = active - 1;
+            d->stagesFromMouse = 1;
+        }
+    }
     razerClose(&c);
     if (d->dpi > 0 && d->controlState < 2) {
         d->controlState = 2;
@@ -827,6 +847,29 @@ static void mouseReadAll(Device *d) {
     copyW(g_mouseStatus, 160,
           tr(L"انقرأت القيم من الماوس نفسه",
              L"Values read from the mouse itself"));
+}
+static void saveBackup(Device *d); // defined with settings below
+static void captureBackup(Device *d) {
+    if (d->dpi <= 0) return;
+    d->bakDpi = d->dpi; d->bakPolling = d->polling;
+    d->bakIdle = d->idleSec; d->bakLowThr = d->lowThr;
+    d->bakActive = d->activeStage;
+    for (int i = 0; i < 5; i++) d->bakStages[i] = d->stages[i];
+    d->hasBackup = 1;
+    saveBackup(d);
+}
+static int razerWriteStages(Device *d, RazerConn *c) {
+    BYTE args[37]; memset(args, 0, sizeof(args));
+    args[0] = 1; // varstore: saved on the mouse
+    args[1] = (BYTE)(d->activeStage + 1);
+    for (int i = 0; i < 5; i++) {
+        BYTE *st = args + 2 + i * 7;
+        st[0] = (BYTE)(i + 1);
+        st[1] = (BYTE)(d->stages[i] >> 8); st[2] = (BYTE)d->stages[i];
+        st[3] = (BYTE)(d->stages[i] >> 8); st[4] = (BYTE)d->stages[i];
+    }
+    BYTE a[80];
+    return razerCmd(c->h, c->setF, c->getF, 0x04, 0x06, 37, args, a);
 }
 static void mouseWrite(Device *d, BYTE cls, BYTE id, BYTE dataSize,
                        const BYTE *args, const WCHAR *what,
@@ -838,6 +881,14 @@ static void mouseWrite(Device *d, BYTE cls, BYTE id, BYTE dataSize,
                  L"Logitech: DPI control only for now"));
         return;
     }
+    if (!d->hasBackup) { mouseReadAll(d); captureBackup(d); }
+    if (verifyKind == 6) { // manual backup of current mouse values
+        mouseReadAll(d); captureBackup(d);
+        copyW(g_mouseStatus, 160,
+              tr(L"انحفظت نسخة احتياطية من إعدادات ماوسك",
+                 L"Backup of your mouse settings saved"));
+        return;
+    }
     RazerConn c;
     if (!razerOpenPid(d->pid, &c)) {
         copyW(g_mouseStatus, 160,
@@ -845,13 +896,43 @@ static void mouseWrite(Device *d, BYTE cls, BYTE id, BYTE dataSize,
                  L"Mouse did not answer; move it, close Synapse, retry"));
         return;
     }
-    BYTE a[16];
-    int ok = razerCmd(c.h, c.setF, c.getF, cls, id, dataSize, args, a);
+    BYTE a[80];
+    int ok;
+    if (verifyKind == 4) { // DPI stages onboard
+        ok = razerWriteStages(d, &c);
+    } else if (verifyKind == 5) { // restore backup
+        if (!d->hasBackup) ok = 0;
+        else {
+            BYTE da[7] = {0, (BYTE)(d->bakDpi >> 8), (BYTE)d->bakDpi,
+                          (BYTE)(d->bakDpi >> 8), (BYTE)d->bakDpi, 0, 0};
+            ok = razerCmd(c.h, c.setF, c.getF, 0x04, 0x05, 7, da, a);
+            if (d->bakPolling > 0) {
+                BYTE pc = d->bakPolling == 1000 ? 0x01
+                          : d->bakPolling == 500 ? 0x02 : 0x08;
+                ok = razerCmd(c.h, c.setF, c.getF, 0x00, 0x05, 1, &pc, a) && ok;
+            }
+            if (d->bakIdle > 0) {
+                BYTE ia[2] = {(BYTE)(d->bakIdle >> 8), (BYTE)d->bakIdle};
+                ok = razerCmd(c.h, c.setF, c.getF, 0x07, 0x03, 2, ia, a) && ok;
+            }
+            if (d->bakLowThr >= 0) {
+                BYTE lc = (BYTE)((d->bakLowThr * 255 + 50) / 100);
+                ok = razerCmd(c.h, c.setF, c.getF, 0x07, 0x01, 1, &lc, a) && ok;
+            }
+            for (int i = 0; i < 5; i++) d->stages[i] = d->bakStages[i];
+            d->activeStage = d->bakActive;
+            if (d->stagesFromMouse) ok = razerWriteStages(d, &c) && ok;
+        }
+    } else {
+        ok = razerCmd(c.h, c.setF, c.getF, cls, id, dataSize, args, a);
+    }
     razerClose(&c);
     if (ok) {
         mouseReadAll(d); // verify by reading back, send success is not proof
         int actual = verifyKind == 0 ? d->dpi : verifyKind == 1 ? d->polling
-                     : verifyKind == 2 ? d->idleSec : d->lowThr;
+                     : verifyKind == 2 ? d->idleSec
+                     : verifyKind == 4 ? d->stages[d->activeStage]
+                     : verifyKind == 5 ? d->dpi : d->lowThr;
         if (actual == verifyValue) {
             if (d->controlState < 3) {
                 d->controlState = 3;
@@ -876,7 +957,7 @@ static void mouseWrite(Device *d, BYTE cls, BYTE id, BYTE dataSize,
 
 typedef struct {
     int idx, isWrite, verifyKind, verifyValue;
-    BYTE cls, id, dataSize, args[7];
+    BYTE cls, id, dataSize, args[80];
     WCHAR what[64];
 } MouseOp;
 static DWORD WINAPI mouseThread(LPVOID arg) {
@@ -955,7 +1036,15 @@ static void loadDeviceSettings(Device *d) {
         WCHAR kn[16]; _snwprintf(kn, 16, L"Stage%d", i);
         int v = (int)regDword(k, kn, (DWORD)d->stages[i]);
         if (v >= 100 && v <= 35000) d->stages[i] = v;
+        _snwprintf(kn, 16, L"BakStage%d", i);
+        d->bakStages[i] = (int)regDword(k, kn, 0);
     }
+    d->hasBackup = regDword(k, L"HasBackup", 0) ? 1 : 0;
+    d->bakDpi = (int)regDword(k, L"BakDpi", 0);
+    d->bakPolling = (int)regDword(k, L"BakPolling", 0);
+    d->bakIdle = (int)regDword(k, L"BakIdle", 0);
+    d->bakLowThr = (int)regDword(k, L"BakLowThr", (DWORD)-1);
+    d->bakActive = (int)regDword(k, L"BakActive", 0);
     RegCloseKey(k);
 }
 static void saveDeviceSettings(Device *d) {
@@ -976,6 +1065,25 @@ static void saveDeviceSettings(Device *d) {
         {L"Stage2", (DWORD)d->stages[2]}, {L"Stage3", (DWORD)d->stages[3]},
         {L"Stage4", (DWORD)d->stages[4]}};
     for (int i = 0; i < 12; i++)
+        RegSetValueExW(k, vals[i].n, 0, REG_DWORD, (BYTE *)&vals[i].v,
+                       sizeof(DWORD));
+    RegCloseKey(k);
+}
+
+static void saveBackup(Device *d) {
+    WCHAR key[256]; deviceKey(d->name, key, 256);
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, key, 0, NULL, 0, KEY_WRITE, NULL,
+                        &k, NULL) != ERROR_SUCCESS)
+        return;
+    struct { const WCHAR *n; DWORD v; } vals[] = {
+        {L"HasBackup", (DWORD)d->hasBackup}, {L"BakDpi", (DWORD)d->bakDpi},
+        {L"BakPolling", (DWORD)d->bakPolling}, {L"BakIdle", (DWORD)d->bakIdle},
+        {L"BakLowThr", (DWORD)d->bakLowThr}, {L"BakActive", (DWORD)d->bakActive},
+        {L"BakStage0", (DWORD)d->bakStages[0]}, {L"BakStage1", (DWORD)d->bakStages[1]},
+        {L"BakStage2", (DWORD)d->bakStages[2]}, {L"BakStage3", (DWORD)d->bakStages[3]},
+        {L"BakStage4", (DWORD)d->bakStages[4]}};
+    for (int i = 0; i < 11; i++)
         RegSetValueExW(k, vals[i].n, 0, REG_DWORD, (BYTE *)&vals[i].v,
                        sizeof(DWORD));
     RegCloseKey(k);
@@ -1958,7 +2066,19 @@ static void mergeFresh(Device *fresh, int n) {
                 fresh[i].polling = g_dev[j].polling;
                 fresh[i].idleSec = g_dev[j].idleSec;
                 fresh[i].lowThr = g_dev[j].lowThr;
-                for (int k2 = 0; k2 < 5; k2++) fresh[i].stages[k2] = g_dev[j].stages[k2];
+                for (int k2 = 0; k2 < 5; k2++) {
+                    fresh[i].stages[k2] = g_dev[j].stages[k2];
+                    fresh[i].bakStages[k2] = g_dev[j].bakStages[k2];
+                }
+                fresh[i].activeStage = g_dev[j].activeStage;
+                fresh[i].stageCount = g_dev[j].stageCount;
+                fresh[i].stagesFromMouse = g_dev[j].stagesFromMouse;
+                fresh[i].hasBackup = g_dev[j].hasBackup;
+                fresh[i].bakDpi = g_dev[j].bakDpi;
+                fresh[i].bakPolling = g_dev[j].bakPolling;
+                fresh[i].bakIdle = g_dev[j].bakIdle;
+                fresh[i].bakLowThr = g_dev[j].bakLowThr;
+                fresh[i].bakActive = g_dev[j].bakActive;
                 if (g_dev[j].controlState > fresh[i].controlState)
                     fresh[i].controlState = g_dev[j].controlState;
                 break;
@@ -2521,6 +2641,7 @@ enum {
     ZA_DPI_MINUS, ZA_DPI_PLUS, ZA_DPI_PRESET, ZA_POLLING, ZA_IDLE,
     ZA_LOWTHR_MINUS, ZA_LOWTHR_PLUS, ZA_NAV, ZA_DEVTAB, ZA_STAGE,
     ZA_STAGE_MINUS, ZA_STAGE_PLUS, ZA_BACKUP, ZA_RESTORE, ZA_UPDATE,
+    ZA_STAGE_MOVE,
     ZA_ABOUT, ZA_MODE, ZA_THEME, ZA_OVERLAY, ZA_OVERLAY_POS,
     ZA_MODE_SET, ZA_OVERLAY_SHAPE, ZA_WIZ_OPT, ZA_WIZ_NEXT,
     ZA_WIZ_BACK, ZA_WIZARD, ZA_REFRESH, ZA_MOUSE_CARD
@@ -3162,7 +3283,7 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
     }
     int y = S(72);
     // DPI hero card with slider
-    RECT card = {pad, y, rc.right - pad, y + S(252)};
+    RECT card = {pad, y, rc.right - pad, y + S(226)};
     fillRound(mem, card, S(16), RGB(29, 31, 36));
     RECT lab = {card.left + S(24), y + S(18), card.right - S(24),
                 y + S(48)};
@@ -3195,10 +3316,10 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
     g_dpiSlider.top += g_zoneOffY; g_dpiSlider.bottom += g_zoneOffY;
     g_dpiSlider.top -= S(10); g_dpiSlider.bottom += S(10);
     // editable DPI stages (official-apps pattern)
-    RECT slab = {card.left + S(24), y + S(188), card.right - S(24),
-                 y + S(210)};
-    drawText(mem, tr(L"مراحل DPI - اضغط مرحلة لتطبيقها",
-                     L"DPI stages - tap a stage to apply"),
+    RECT slab = {card.left + S(24), y + S(162), card.right - S(24),
+                 y + S(184)};
+    drawText(mem, tr(L"مراحل DPI - زر التبديل تحت الماوس يتنقل بينها",
+                     L"DPI stages - the underside button cycles them"),
              slab, RGB(168, 175, 188), 12, 0,
              (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_VCENTER);
     int chipW = (card.right - card.left - S(48) - 4 * S(10)) / 5;
@@ -3206,11 +3327,11 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
         int x = g_langAr
             ? card.right - S(24) - chipW - i * (chipW + S(10))
             : card.left + S(24) + i * (chipW + S(10));
-        RECT chip = {x, y + S(212), x + chipW, y + S(242)};
+        RECT chip = {x, y + S(186), x + chipW, y + S(216)};
         WCHAR t[16]; _snwprintf(t, 16, L"%d", d->stages[i]);
         drawChip(mem, chip, t, d->dpi == d->stages[i], ZA_STAGE, i);
     }
-    y += S(268);
+    y += S(242);
     // edit selected stage value (saved locally, applied on tap)
     WCHAR sv[64], slab2[96];
     _snwprintf(sv, 64, L"%d", d->stages[g_stageSel]);
@@ -3218,7 +3339,19 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
                g_stageSel + 1);
     drawStepRow(mem, rc, pad, y, slab2, sv,
                 ZA_STAGE_MINUS, ZA_STAGE_PLUS);
-    y += S(64);
+    {   // reorder selected stage earlier/later in the cycle
+        RECT mv1 = g_langAr ? (RECT){rc.right - pad - S(300), y + S(8),
+                                     rc.right - pad - S(238), y + S(40)}
+                            : (RECT){pad + S(238), y + S(8),
+                                     pad + S(300), y + S(40)};
+        RECT mv2 = g_langAr ? (RECT){rc.right - pad - S(232), y + S(8),
+                                     rc.right - pad - S(170), y + S(40)}
+                            : (RECT){pad + S(170), y + S(8),
+                                     pad + S(232), y + S(40)};
+        drawChip(mem, mv1, tr(L"قبل", L"Earlier"), 0, ZA_STAGE_MOVE, -1);
+        drawChip(mem, mv2, tr(L"بعد", L"Later"), 0, ZA_STAGE_MOVE, 1);
+    }
+    y += S(56);
     if (d->protocol == 2) {
         drawRow(mem, rc, pad, y,
                 tr(L"Logitech HID++: تحكم DPI فقط حاليًا",
@@ -3233,7 +3366,7 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
         return;
     }
     // polling segmented
-    RECT card2 = {pad, y, rc.right - pad, y + S(104)};
+    RECT card2 = {pad, y, rc.right - pad, y + S(84)};
     fillRound(mem, card2, S(16), RGB(29, 31, 36));
     RECT lab2 = {card2.left + S(24), y + S(14), card2.right - S(24),
                  y + S(42)};
@@ -3246,11 +3379,11 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
         int x = g_langAr
             ? card2.right - S(24) - segW - i * (segW + S(10))
             : card2.left + S(24) + i * (segW + S(10));
-        RECT seg = {x, y + S(50), x + segW, y + S(88)};
+        RECT seg = {x, y + S(46), x + segW, y + S(80)};
         WCHAR t[24]; _snwprintf(t, 24, L"%d Hz", rates[i]);
         drawChip(mem, seg, t, d->polling == rates[i], ZA_POLLING, rates[i]);
     }
-    y += S(124);
+    y += S(108);
     // idle + low power side by side
     int halfW = (rc.right - pad * 2 - S(16)) / 2;
     RECT idleCard = g_langAr
@@ -3258,7 +3391,7 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
         : (RECT){pad, y, pad + halfW, y + S(104)};
     RECT lowCard = g_langAr
         ? (RECT){pad, y, pad + halfW, y + S(104)}
-        : (RECT){rc.right - pad - halfW, y, rc.right - pad, y + S(104)};
+        : (RECT){rc.right - pad - halfW, y, rc.right - pad, y + S(84)};
     fillRound(mem, idleCard, S(16), RGB(29, 31, 36));
     fillRound(mem, lowCard, S(16), RGB(29, 31, 36));
     RECT il = {idleCard.left + S(20), y + S(14), idleCard.right - S(20),
@@ -3273,7 +3406,7 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
         int x = g_langAr
             ? idleCard.right - S(20) - mW - i * (mW + S(8))
             : idleCard.left + S(20) + i * (mW + S(8));
-        RECT chip = {x, y + S(52), x + mW, y + S(88)};
+        RECT chip = {x, y + S(46), x + mW, y + S(80)};
         WCHAR t[16]; _snwprintf(t, 16, L"%d", mins[i]);
         drawChip(mem, chip, t, curMin == mins[i], ZA_IDLE, mins[i]);
     }
@@ -3285,29 +3418,56 @@ static void paintMouse(HDC mem, RECT rc, int pad) {
     WCHAR lv[24];
     if (d->lowThr >= 0) _snwprintf(lv, 24, L"%d%%", d->lowThr);
     else copyW(lv, 24, L"-");
-    RECT minus = {lowCard.left + S(20), y + S(52), lowCard.left + S(64),
-                  y + S(88)};
-    RECT plus = {lowCard.right - S(64), y + S(52), lowCard.right - S(20),
-                 y + S(88)};
-    RECT mid = {minus.right, y + S(52), plus.left, y + S(88)};
+    RECT minus = {lowCard.left + S(20), y + S(46), lowCard.left + S(64),
+                  y + S(80)};
+    RECT plus = {lowCard.right - S(64), y + S(46), lowCard.right - S(20),
+                 y + S(80)};
+    RECT mid = {minus.right, y + S(46), plus.left, y + S(80)};
     drawChip(mem, minus, L"-", 0, ZA_LOWTHR_MINUS, 0);
     drawChip(mem, plus, L"+", 0, ZA_LOWTHR_PLUS, 0);
     drawText(mem, lv, mid, accentColor(), 16, 1,
              DT_CENTER | DT_VCENTER);
-    y += S(124);
-    RECT st = {pad, y, rc.right - pad, y + S(34)};
+    y += S(108);
+    RECT st = {pad, y, rc.right - pad, y + S(30)};
     drawText(mem, g_mouseStatus, st, accentColor(), 13, 0,
              (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_VCENTER);
-    y += S(38);
-    RECT hint = {pad, y, rc.right - pad, y + S(56)};
-    drawText(mem,
-             tr(L"كل تغيير ينكتب في ذاكرة الماوس ويبقى بدون WATTLY. "
-                "أغلق Synapse قبل التعديل عشان ما يتعارضون.",
-                L"Every change is written to the mouse and stays without "
-                "WATTLY. Close Synapse before editing."),
-             hint, RGB(168, 175, 188), 12, 0,
-             (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) |
-                 DT_WORDBREAK);
+    y += S(34);
+    // honest support card + backup/restore (no fake buttons)
+    RECT sup = {pad, y, rc.right - pad, y + S(104)};
+    fillRound(mem, sup, S(16), RGB(29, 31, 36));
+    int viper = _wcsicmp(d->pid, L"00df") == 0 ||
+                _wcsicmp(d->pid, L"00de") == 0 ||
+                _wcsicmp(d->pid, L"00c0") == 0 ||
+                _wcsicmp(d->pid, L"00c1") == 0;
+    WCHAR line1[200], line2[200];
+    _snwprintf(line1, 200, L"%s",
+        viper ? tr(L"الألوان RGB: غير مدعومة - ماوسك بلا إضاءة أصلًا، فيه لمبة مؤشر فقط",
+                   L"RGB: unsupported - this mouse has no lighting, indicator LED only")
+              : tr(L"الألوان RGB: لم تُختبر على موديلك بعد، ما نكتب شيئًا غير مؤكد",
+                   L"RGB: not hardware-tested on your model yet"));
+    _snwprintf(line2, 200, L"%s",
+        tr(L"الأزرار والرفع LOD: إعادة التعيين غير موثقة بأمان لموديلك، فما نعرض أزرارًا شكلية",
+           L"Buttons/LOD: remapping is not safely documented for your model"));
+    UINT al = (g_langAr ? (DT_RIGHT | DT_RTLREADING) : DT_LEFT) | DT_VCENTER;
+    RECT l1 = {sup.left + S(20), y + S(8), sup.right - S(20), y + S(36)};
+    RECT l2 = {sup.left + S(20), y + S(36), sup.right - S(20), y + S(64)};
+    drawText(mem, line1, l1, RGB(168, 175, 188), 12, 0, al);
+    drawText(mem, line2, l2, RGB(168, 175, 188), 12, 0, al);
+    int bw = (sup.right - sup.left - S(52)) / 2;
+    RECT bk = g_langAr ? (RECT){sup.right - S(20) - bw, y + S(66),
+                                sup.right - S(20), y + S(98)}
+                       : (RECT){sup.left + S(20), y + S(66),
+                                sup.left + S(20) + bw, y + S(98)};
+    RECT rs = g_langAr ? (RECT){sup.left + S(20), y + S(66),
+                                sup.left + S(20) + bw, y + S(98)}
+                       : (RECT){sup.right - S(20) - bw, y + S(66),
+                                sup.right - S(20), y + S(98)};
+    drawChip(mem, bk, tr(L"احفظ نسخة احتياطية", L"Save backup"), 0,
+             ZA_BACKUP, 0);
+    drawChip(mem, rs,
+             d->hasBackup ? tr(L"استرجع النسخة", L"Restore backup")
+                          : tr(L"لا نسخة بعد", L"No backup yet"),
+             0, ZA_RESTORE, 0);
 }
 
 
@@ -4490,9 +4650,42 @@ static void handleZone(HWND hwnd, int action, int idx) {
     case ZA_STAGE:
         if (d && idx >= 0 && idx < 5) {
             g_stageSel = idx;
-            handleZone(hwnd, ZA_DPI_PRESET, d->stages[idx]);
+            d->activeStage = idx;
+            if (d->protocol == 1 && d->stagesFromMouse)
+                mouseAsync(g_sel, 1, 0x04, 0x06, 0, NULL,
+                           tr(L"مراحل DPI", L"DPI stages"), 4,
+                           d->stages[idx]);
+            else
+                handleZone(hwnd, ZA_DPI_PRESET, d->stages[idx]);
             return;
         }
+        break;
+    case ZA_STAGE_MOVE:
+        if (d && idx != 0) {
+            int j = g_stageSel + (idx > 0 ? 1 : -1);
+            if (j >= 0 && j < 5) {
+                int t = d->stages[g_stageSel];
+                d->stages[g_stageSel] = d->stages[j];
+                d->stages[j] = t;
+                if (d->activeStage == g_stageSel) d->activeStage = j;
+                else if (d->activeStage == j) d->activeStage = g_stageSel;
+                g_stageSel = j;
+                saveDeviceSettings(d);
+                if (d->protocol == 1 && d->stagesFromMouse)
+                    mouseAsync(g_sel, 1, 0x04, 0x06, 0, NULL,
+                               tr(L"ترتيب المراحل", L"Stage order"), 4,
+                               d->stages[d->activeStage]);
+            }
+        }
+        break;
+    case ZA_BACKUP:
+        if (d) mouseAsync(g_sel, 1, 0, 0, 0, NULL,
+                          tr(L"نسخة احتياطية", L"Backup"), 6, 0);
+        break;
+    case ZA_RESTORE:
+        if (d && d->hasBackup)
+            mouseAsync(g_sel, 1, 0, 0, 0, NULL,
+                       tr(L"استرجاع النسخة", L"Restore backup"), 5, d->bakDpi);
         break;
     case ZA_STAGE_MINUS: case ZA_STAGE_PLUS:
         if (d) {
@@ -4502,6 +4695,10 @@ static void handleZone(HWND hwnd, int action, int idx) {
             if (v > 35000) v = 35000;
             d->stages[g_stageSel] = v;
             saveDeviceSettings(d);
+            if (d->protocol == 1 && d->stagesFromMouse)
+                mouseAsync(g_sel, 1, 0x04, 0x06, 0, NULL,
+                           tr(L"مراحل DPI", L"DPI stages"), 4,
+                           d->stages[d->activeStage]);
         }
         break;
     case ZA_POLLING:
